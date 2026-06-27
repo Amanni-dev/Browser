@@ -1,0 +1,2152 @@
+// Copyright (C) 2026  Amanni
+//
+// hello@amanni.dev
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const format_mod = @import("format.zig");
+const Format = format_mod.Format;
+const TensorInfo = format_mod.TensorInfo;
+const DType = format_mod.DType;
+
+const max_header_json_size: u64 = 100_000_000;
+const max_json_file_size: u64 = 200_000_000;
+const max_vocab_size: usize = 10_000_000;
+const max_shard_count: usize = 10_000;
+const name_buf_size: usize = 256;
+const max_json_depth: usize = 128;
+
+const ShardInfo = struct {
+    data: []align(std.heap.page_size_min) const u8,
+    tensor_base: usize,
+};
+
+const TensorEntry = struct {
+    shard_idx: usize,
+    data_start: usize,
+    data_end: usize,
+    dtype: DType,
+    n_dims: u32,
+    dims: [4]u64,
+};
+
+const MetaValue = union(enum) {
+    string: []const u8,
+    uint: u64,
+    float: f64,
+    bool_val: bool,
+};
+
+pub const SafeTensorsDir = struct {
+    allocator: Allocator,
+
+    tensors: std.StringHashMap(TensorEntry),
+
+    shard_data: []ShardInfo,
+
+    config_meta: std.StringHashMap(MetaValue),
+
+    vocab: ?[][]u8,
+
+    merges: ?[][]u8,
+
+    owned_strings: std.ArrayList([]u8),
+
+    fused_tensors: std.StringHashMap(TensorEntry),
+    repacked_f32: std.ArrayList([]f32),
+
+    pub fn open(allocator: Allocator, dir_path: []const u8) !SafeTensorsDir {
+        var tensors = std.StringHashMap(TensorEntry).init(allocator);
+        errdefer tensors.deinit();
+        var fused_tensors = std.StringHashMap(TensorEntry).init(allocator);
+        errdefer fused_tensors.deinit();
+        var repacked_f32: std.ArrayList([]f32) = .empty;
+        errdefer {
+            for (repacked_f32.items) |s| allocator.free(s);
+            repacked_f32.deinit(allocator);
+        }
+
+        var config_meta = std.StringHashMap(MetaValue).init(allocator);
+        errdefer config_meta.deinit();
+
+        var owned_strings: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (owned_strings.items) |s| allocator.free(s);
+            owned_strings.deinit(allocator);
+        }
+
+        var shard_name_list: std.ArrayList([]const u8) = .empty;
+        defer shard_name_list.deinit(allocator);
+        var shard_name_to_idx = std.StringHashMap(usize).init(allocator);
+        defer shard_name_to_idx.deinit();
+
+        {
+            const index_path = try std.fs.path.join(allocator, &.{ dir_path, "model.safetensors.index.json" });
+            defer allocator.free(index_path);
+
+            var index_valid = false;
+            if (readFile(allocator, index_path)) |index_json| {
+                defer allocator.free(index_json);
+                parseIndexJson(
+                    allocator,
+                    index_json,
+                    &shard_name_list,
+                    &shard_name_to_idx,
+                    &owned_strings,
+                ) catch |err| {
+                    std.log.warn("index.json parse failed (will discover shards): {}", .{err});
+                };
+                if (shard_name_list.items.len > 0) {
+                    const check_path = try std.fs.path.join(allocator, &.{ dir_path, shard_name_list.items[0] });
+                    defer allocator.free(check_path);
+                    const check_z = try allocator.dupeZ(u8, check_path);
+                    defer allocator.free(check_z);
+                    const check_fd = std.posix.system.open(check_z.ptr, .{}, @as(std.posix.mode_t, 0));
+                    if (check_fd >= 0) {
+                        closeFd(check_fd);
+                        index_valid = true;
+                    }
+                }
+            } else |_| {}
+
+            if (!index_valid) {
+                std.log.debug("[st] index invalid, discovering shards in '{s}'", .{dir_path});
+                shard_name_list.clearRetainingCapacity();
+                shard_name_to_idx.clearRetainingCapacity();
+                try discoverShards(allocator, dir_path, &shard_name_list, &shard_name_to_idx, &owned_strings);
+                std.log.debug("[st] discovered {d} shards", .{shard_name_list.items.len});
+            } else {
+                std.log.debug("[st] index valid with {d} shards", .{shard_name_list.items.len});
+            }
+
+            if (shard_name_list.items.len == 0) return error.FileNotFound;
+        }
+
+        std.log.debug("[st] about to mmap {d} shards", .{shard_name_list.items.len});
+        const shard_count = shard_name_list.items.len;
+        const shard_data = try allocator.alloc(ShardInfo, shard_count);
+        errdefer allocator.free(shard_data);
+
+        var shards_mmapped: usize = 0;
+        errdefer {
+            for (shard_data[0..shards_mmapped]) |s| std.posix.munmap(s.data);
+        }
+
+        for (shard_name_list.items, 0..) |shard_name, si| {
+            const shard_path = try std.fs.path.join(allocator, &.{ dir_path, shard_name });
+            defer allocator.free(shard_path);
+
+            std.log.debug("[st] opening shard {d}: '{s}'", .{ si, shard_path });
+            const shard_z = try allocator.dupeZ(u8, shard_path);
+            defer allocator.free(shard_z);
+            const fd = std.posix.system.open(shard_z.ptr, .{}, @as(std.posix.mode_t, 0));
+            if (fd < 0) {
+                shard_data[si] = .{ .data = &.{}, .tensor_base = 0 };
+                continue;
+            }
+            defer closeFd(fd);
+
+            const file_size: usize = fileSizeFd(fd) orelse return error.FileNotFound;
+            if (file_size < 8) return error.InvalidSafeTensors;
+
+            const mapped = try std.posix.mmap(
+                null,
+                file_size,
+                .{ .READ = true },
+                .{ .TYPE = .SHARED },
+                fd,
+                0,
+            );
+            std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+            const json_len = std.mem.readInt(u64, mapped[0..8], .little);
+            const total_header_size = std.math.add(u64, 8, json_len) catch return error.InvalidSafeTensors;
+            if (total_header_size > max_header_json_size or total_header_size > file_size) {
+                std.posix.munmap(mapped);
+                return error.InvalidSafeTensors;
+            }
+
+            shard_data[si] = .{
+                .data = mapped,
+                .tensor_base = 8 + @as(usize, @intCast(json_len)),
+            };
+            shards_mmapped += 1;
+
+            const json_bytes = mapped[8 .. 8 + json_len];
+            try parseShardHeader(allocator, json_bytes, si, &tensors, &owned_strings);
+        }
+
+        {
+            const cfg_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
+            defer allocator.free(cfg_path);
+
+            if (readFile(allocator, cfg_path)) |cfg_json| {
+                defer allocator.free(cfg_json);
+                parseConfigJson(allocator, cfg_json, &config_meta, &owned_strings) catch |err| {
+                    std.log.warn("config.json parse failed (using defaults): {}", .{err});
+                };
+            } else |_| {}
+        }
+
+        var vocab: ?[][]u8 = null;
+        var merges: ?[][]u8 = null;
+        {
+            const tok_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
+            defer allocator.free(tok_path);
+
+            if (readFile(allocator, tok_path)) |tok_json| {
+                defer allocator.free(tok_json);
+                parseTokenizerJson(allocator, tok_json, &vocab, &merges, &owned_strings) catch |err| {
+                    std.log.warn("tokenizer.json parse failed: {}", .{err});
+                };
+            } else |_| {}
+        }
+
+        fuseNvfp4Experts(allocator, &tensors, &fused_tensors, &repacked_f32, shard_data, &config_meta, &owned_strings) catch |err| {
+            std.log.warn("NVFP4 expert fusion failed (will use individual lookup): {}", .{err});
+        };
+        if (fused_tensors.count() > 0)
+            std.log.info("[st] fused {d} NVFP4 entries", .{fused_tensors.count()});
+
+        return SafeTensorsDir{
+            .allocator = allocator,
+            .tensors = tensors,
+            .fused_tensors = fused_tensors,
+            .repacked_f32 = repacked_f32,
+            .shard_data = shard_data,
+            .config_meta = config_meta,
+            .vocab = vocab,
+            .merges = merges,
+            .owned_strings = owned_strings,
+        };
+    }
+
+    pub fn tensorCount(self: *const SafeTensorsDir) u64 {
+        return @intCast(self.tensors.count());
+    }
+
+    pub fn totalParams(self: *const SafeTensorsDir) u64 {
+        var total: u64 = 0;
+        var it = self.tensors.valueIterator();
+        while (it.next()) |entry| {
+            var n: u64 = 1;
+            for (0..entry.n_dims) |i| n = std.math.mul(u64, n, entry.dims[i]) catch std.math.maxInt(u64);
+            total = std.math.add(u64, total, n) catch std.math.maxInt(u64);
+        }
+        return total;
+    }
+
+    pub fn totalBytes(self: *const SafeTensorsDir) usize {
+        var total: usize = 0;
+        for (self.shard_data) |shard| total += shard.data.len;
+        return total;
+    }
+
+    pub fn deinit(self: *SafeTensorsDir) void {
+        for (self.shard_data) |s| std.posix.munmap(s.data);
+        self.allocator.free(self.shard_data);
+
+        if (self.vocab) |v| self.allocator.free(v);
+        if (self.merges) |m| self.allocator.free(m);
+
+        for (self.owned_strings.items) |s| self.allocator.free(s);
+        self.owned_strings.deinit(self.allocator);
+
+        self.tensors.deinit();
+        self.fused_tensors.deinit();
+        for (self.repacked_f32.items) |s| self.allocator.free(s);
+        self.repacked_f32.deinit(self.allocator);
+        self.config_meta.deinit();
+    }
+
+    pub fn format(self: *SafeTensorsDir) Format {
+        return .{ .ptr = self, .vtable = &vtable, .is_safetensors = true };
+    }
+
+    fn getTensorImpl(ptr: *anyopaque, name: []const u8) ?TensorInfo {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        if (self.fused_tensors.getEntry(name)) |e| {
+            return self.entryToInfo(e.key_ptr.*, e.value_ptr.*);
+        }
+        if (self.lookupStable(name)) |r| return self.entryToInfo(r.key, r.entry);
+        var buf: [name_buf_size]u8 = undefined;
+        for (hf_prefixes) |pfx| {
+            var iter = ggufToHfNameIter(name, pfx);
+            while (iter.next(&buf)) |hf_name| {
+                if (self.lookupStable(hf_name)) |r| return self.entryToInfo(r.key, r.entry);
+            }
+        }
+        return null;
+    }
+
+    const StableLookup = struct { key: []const u8, entry: TensorEntry };
+
+    fn lookupStable(self: *SafeTensorsDir, name: []const u8) ?StableLookup {
+        const e = self.tensors.getEntry(name) orelse return null;
+        return .{ .key = e.key_ptr.*, .entry = e.value_ptr.* };
+    }
+
+    fn entryToInfo(self: *SafeTensorsDir, name: []const u8, entry: TensorEntry) ?TensorInfo {
+        if (entry.shard_idx == max_shard_count) {
+            const data_ptr: [*]const u8 = @ptrFromInt(entry.data_start);
+            return TensorInfo{
+                .name = name,
+                .n_dims = entry.n_dims,
+                .dims = .{
+                    @intCast(entry.dims[0]),
+                    @intCast(entry.dims[1]),
+                    @intCast(entry.dims[2]),
+                    @intCast(entry.dims[3]),
+                },
+                .dtype = entry.dtype,
+                .data_ptr = data_ptr,
+            };
+        }
+        if (entry.shard_idx >= self.shard_data.len) {
+            std.log.err("Invalid shard index {d} for tensor {s} (have {d} shards)", .{ entry.shard_idx, name, self.shard_data.len });
+            return null;
+        }
+        const shard = self.shard_data[entry.shard_idx];
+        const abs_start = std.math.add(usize, shard.tensor_base, entry.data_start) catch {
+            std.log.err("Tensor offset overflow for {s}", .{name});
+            return null;
+        };
+        const data_len = std.math.sub(usize, entry.data_end, entry.data_start) catch {
+            std.log.err("Tensor data_end < data_start for {s}", .{name});
+            return null;
+        };
+        const abs_end = std.math.add(usize, abs_start, data_len) catch {
+            std.log.err("Tensor end overflow for {s}", .{name});
+            return null;
+        };
+        if (abs_end > shard.data.len) {
+            std.log.err("Tensor data exceeds shard bounds for {s} (end={d}, shard_size={d})", .{ name, abs_end, shard.data.len });
+            return null;
+        }
+        return TensorInfo{
+            .name = name,
+            .n_dims = entry.n_dims,
+            .dims = entry.dims,
+            .dtype = entry.dtype,
+            .data_ptr = shard.data[abs_start..].ptr,
+        };
+    }
+
+    fn getMetaStrImpl(ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        const lookup = self.config_meta.get(key) orelse
+            lookupMetaAllTranslations(&self.config_meta, key) orelse return null;
+        return switch (lookup) {
+            .string => |s| s,
+            else => null,
+        };
+    }
+
+    fn getMetaU32Impl(ptr: *anyopaque, key: []const u8) ?u32 {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        const v = self.config_meta.get(key) orelse
+            lookupMetaAllTranslations(&self.config_meta, key) orelse return null;
+        return switch (v) {
+            .uint => |u| if (u <= std.math.maxInt(u32)) @intCast(u) else null,
+            .float => |f| if (f >= 0 and f <= std.math.maxInt(u32)) @intFromFloat(f) else null,
+            else => null,
+        };
+    }
+
+    fn getMetaF32Impl(ptr: *anyopaque, key: []const u8) ?f32 {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        const v = self.config_meta.get(key) orelse
+            lookupMetaAllTranslations(&self.config_meta, key) orelse return null;
+        return switch (v) {
+            .float => |f| @floatCast(f),
+            .uint => |u| @floatFromInt(u),
+            else => null,
+        };
+    }
+
+    fn getMetaU32ArrayImpl(_: *anyopaque, _: []const u8) ?[]const u32 {
+        return null;
+    }
+
+    fn getVocabImpl(ptr: *anyopaque) ?[]const []const u8 {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        return self.vocab;
+    }
+
+    fn getMergesImpl(ptr: *anyopaque) ?[]const []const u8 {
+        const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        return self.merges;
+    }
+
+    const vtable = Format.VTable{
+        .get_tensor = getTensorImpl,
+        .get_meta_str = getMetaStrImpl,
+        .get_meta_u32 = getMetaU32Impl,
+        .get_meta_f32 = getMetaF32Impl,
+        .get_meta_u32_array = getMetaU32ArrayImpl,
+        .get_vocab = getVocabImpl,
+        .get_merges = getMergesImpl,
+    };
+};
+
+const gguf_hf_layer_map = [_]struct { []const u8, []const u8 }{
+    .{ "attn_norm", "input_layernorm" },
+    .{ "attn_q_norm", "self_attn.q_norm" },
+    .{ "attn_k_norm", "self_attn.k_norm" },
+    .{ "attn_q", "self_attn.q_proj" },
+    .{ "attn_k", "self_attn.k_proj" },
+    .{ "attn_v", "self_attn.v_proj" },
+    .{ "attn_output", "self_attn.o_proj" },
+    .{ "post_attention_norm", "post_attention_layernorm" },
+    .{ "ffn_norm", "pre_feedforward_layernorm" },
+    .{ "ffn_gate", "mlp.gate_proj" },
+    .{ "ffn_up", "mlp.up_proj" },
+    .{ "ffn_down", "mlp.down_proj" },
+    .{ "post_ffw_norm", "post_feedforward_layernorm" },
+    .{ "ffn_gate_exps", "mlp.experts.gate_proj" },
+    .{ "ffn_up_exps", "mlp.experts.up_proj" },
+    .{ "ffn_down_exps", "mlp.experts.down_proj" },
+    .{ "ffn_gate_inp", "mlp.router" },
+    .{ "ffn_gate_inp", "mlp.gate" },
+    .{ "attn_q_a", "self_attn.q_a_proj" },
+    .{ "attn_q_b", "self_attn.q_b_proj" },
+    .{ "attn_q_a_norm", "self_attn.q_a_layernorm" },
+    .{ "attn_kv_a_mqa", "self_attn.kv_a_proj_with_mqa" },
+    .{ "attn_kv_a_norm", "self_attn.kv_a_layernorm" },
+    .{ "attn_k_b", "self_attn.embed_q" },
+    .{ "attn_v_b", "self_attn.unembed_out" },
+    .{ "ffn_gate_shexp", "mlp.shared_experts.gate_proj" },
+    .{ "ffn_up_shexp", "mlp.shared_experts.up_proj" },
+    .{ "ffn_down_shexp", "mlp.shared_experts.down_proj" },
+    .{ "ffn_gate_shexp", "mlp.shared_expert.gate_proj" },
+    .{ "ffn_up_shexp", "mlp.shared_expert.up_proj" },
+    .{ "ffn_down_shexp", "mlp.shared_expert.down_proj" },
+    .{ "exp_probs_b", "mlp.gate.e_score_correction_bias" },
+    .{ "attn_qkv", "linear_attn.in_proj_qkv" },
+    .{ "attn_gate", "linear_attn.in_proj_z" },
+    .{ "ssm_alpha", "linear_attn.in_proj_a" },
+    .{ "ssm_beta", "linear_attn.in_proj_b" },
+    .{ "ssm_out", "linear_attn.out_proj" },
+    .{ "ssm_a", "linear_attn.A_log" },
+    .{ "ssm_conv1d", "linear_attn.conv1d" },
+    .{ "ssm_norm", "linear_attn.norm" },
+};
+
+const hf_prefixes = [_][]const u8{
+    "model.language_model.",
+    "language_model.model.",
+    "model.",
+};
+
+fn ggufToHfName(name: []const u8, buf: *[name_buf_size]u8, prefix: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, name, "token_embd.")) {
+        const attr = name["token_embd.".len..];
+        return std.fmt.bufPrint(buf, "{s}embed_tokens.{s}", .{ prefix, attr }) catch null;
+    }
+    if (std.mem.startsWith(u8, name, "output_norm.")) {
+        const attr = name["output_norm.".len..];
+        return std.fmt.bufPrint(buf, "{s}norm.{s}", .{ prefix, attr }) catch null;
+    }
+    if (std.mem.startsWith(u8, name, "output.")) {
+        const attr = name["output.".len..];
+        return std.fmt.bufPrint(buf, "lm_head.{s}", .{attr}) catch null;
+    }
+
+    if (std.mem.startsWith(u8, name, "blk.")) {
+        const rest = name["blk.".len..];
+        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const layer_str = rest[0..dot1];
+        const suffix = rest[dot1 + 1 ..];
+        const dot2 = std.mem.indexOfScalar(u8, suffix, '.') orelse {
+            for (gguf_hf_layer_map) |mapping| {
+                if (std.mem.eql(u8, suffix, mapping[0])) {
+                    return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}", .{ prefix, layer_str, mapping[1] }) catch null;
+                }
+            }
+            return null;
+        };
+        const component = suffix[0..dot2];
+        const attr = suffix[dot2 + 1 ..];
+
+        if (std.mem.eql(u8, component, "ssm_dt") and std.mem.eql(u8, attr, "bias")) {
+            return std.fmt.bufPrint(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ prefix, layer_str }) catch null;
+        }
+
+        for (gguf_hf_layer_map) |mapping| {
+            if (std.mem.eql(u8, component, mapping[0])) {
+                return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}.{s}", .{ prefix, layer_str, mapping[1], attr }) catch null;
+            }
+        }
+    }
+    return null;
+}
+
+const GgufHfNameIter = struct {
+    name: []const u8,
+    prefix: []const u8,
+    map_idx: usize = 0,
+    is_toplevel: bool = false,
+    toplevel_emitted: bool = false,
+
+    fn next(self: *GgufHfNameIter, buf: *[name_buf_size]u8) ?[]const u8 {
+        if (self.is_toplevel) {
+            if (self.toplevel_emitted) return null;
+            self.toplevel_emitted = true;
+            return ggufToHfName(self.name, buf, self.prefix);
+        }
+
+        if (!std.mem.startsWith(u8, self.name, "blk.")) return null;
+        const rest = self.name["blk.".len..];
+        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const layer_str = rest[0..dot1];
+        const suffix = rest[dot1 + 1 ..];
+        const dot2 = std.mem.indexOfScalar(u8, suffix, '.') orelse {
+            while (self.map_idx < gguf_hf_layer_map.len) {
+                const mapping = gguf_hf_layer_map[self.map_idx];
+                self.map_idx += 1;
+                if (std.mem.eql(u8, suffix, mapping[0])) {
+                    return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}", .{ self.prefix, layer_str, mapping[1] }) catch null;
+                }
+            }
+            return null;
+        };
+        const component = suffix[0..dot2];
+        const attr = suffix[dot2 + 1 ..];
+
+        if (self.map_idx == 0 and std.mem.eql(u8, component, "ssm_dt") and std.mem.eql(u8, attr, "bias")) {
+            self.map_idx = gguf_hf_layer_map.len;
+            return std.fmt.bufPrint(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ self.prefix, layer_str }) catch null;
+        }
+
+        while (self.map_idx < gguf_hf_layer_map.len) {
+            const mapping = gguf_hf_layer_map[self.map_idx];
+            self.map_idx += 1;
+            if (std.mem.eql(u8, component, mapping[0])) {
+                return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}.{s}", .{ self.prefix, layer_str, mapping[1], attr }) catch null;
+            }
+        }
+        return null;
+    }
+};
+
+fn ggufToHfNameIter(name: []const u8, prefix: []const u8) GgufHfNameIter {
+    const is_toplevel = std.mem.startsWith(u8, name, "token_embd.") or
+        std.mem.startsWith(u8, name, "output_norm.") or
+        std.mem.startsWith(u8, name, "output.");
+    return .{ .name = name, .prefix = prefix, .is_toplevel = is_toplevel };
+}
+
+const gguf_hf_meta_map = [_]struct { []const u8, []const u8 }{
+    .{ "block_count", "num_hidden_layers" },
+    .{ "embedding_length", "hidden_size" },
+    .{ "attention.head_count", "num_attention_heads" },
+    .{ "attention.head_count_kv", "num_key_value_heads" },
+    .{ "attention.key_length", "head_dim" },
+    .{ "feed_forward_length", "intermediate_size" },
+    .{ "context_length", "max_position_embeddings" },
+    .{ "rope.freq_base", "rope_theta" },
+    .{ "attention.layer_norm_rms_epsilon", "rms_norm_eps" },
+    .{ "expert_count", "num_experts" },
+    .{ "expert_count", "n_routed_experts" },
+    .{ "expert_used_count", "num_experts_per_tok" },
+    .{ "expert_feed_forward_length", "moe_intermediate_size" },
+    .{ "expert_shared_feed_forward_length", "shared_expert_intermediate_size" },
+    .{ "full_attention_interval", "full_attention_interval" },
+    .{ "ssm.conv_kernel", "linear_conv_kernel_dim" },
+    .{ "ssm.state_size", "linear_key_head_dim" },
+    .{ "ssm.group_count", "linear_num_key_heads" },
+    .{ "ssm.time_step_rank", "linear_num_value_heads" },
+    .{ "partial_rotary_factor", "partial_rotary_factor" },
+};
+
+fn ggufKeyToHf(key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "general.architecture")) return "model_type";
+    if (std.mem.eql(u8, key, "tokenizer.ggml.eos_token_id")) return "eos_token_id";
+
+    {
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, key, pos, '.')) |dot| {
+            const suffix = key[dot + 1 ..];
+            for (gguf_hf_meta_map) |mapping| {
+                if (std.mem.eql(u8, suffix, mapping[0])) return mapping[1];
+            }
+            pos = dot + 1;
+        }
+    }
+    return null;
+}
+
+const gguf_hf_meta_aliases = [_]struct { []const u8, []const u8 }{
+    .{ "expert_count", "num_local_experts" },
+    .{ "expert_count", "num_experts" },
+    .{ "expert_count", "num_experts" },
+};
+
+fn lookupMetaAllTranslations(config_meta: *const std.StringHashMap(MetaValue), key: []const u8) ?MetaValue {
+    if (ggufKeyToHf(key)) |hf_key| {
+        if (config_meta.get(hf_key)) |v| return v;
+    }
+    {
+        var pos2: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, key, pos2, '.')) |dot| {
+            const suffix = key[dot + 1 ..];
+            for (gguf_hf_meta_aliases) |alias| {
+                if (std.mem.eql(u8, suffix, alias[0])) {
+                    if (config_meta.get(alias[1])) |v| return v;
+                }
+            }
+            pos2 = dot + 1;
+        }
+    }
+    return null;
+}
+
+const nvfp4_values_per_byte: usize = 2;
+const nvfp4_scale_group_size: usize = 16;
+
+const max_nvfp4_experts: usize = 1024;
+const fusion_name_buf_size: usize = 256;
+
+const ct_projections = [_]struct { hf: []const u8, gguf_weight: []const u8, gguf_scales: []const u8 }{
+    .{ .hf = "gate_proj", .gguf_weight = "ffn_gate_exps.weight", .gguf_scales = "ffn_gate_exps.scales" },
+    .{ .hf = "up_proj", .gguf_weight = "ffn_up_exps.weight", .gguf_scales = "ffn_up_exps.scales" },
+    .{ .hf = "down_proj", .gguf_weight = "ffn_down_exps.weight", .gguf_scales = "ffn_down_exps.scales" },
+};
+
+const ct_shared_projections = [_]struct { hf: []const u8, gguf_weight: []const u8, gguf_scales: []const u8 }{
+    .{ .hf = "gate_proj", .gguf_weight = "ffn_gate_shexp.weight", .gguf_scales = "ffn_gate_shexp.scales" },
+    .{ .hf = "up_proj", .gguf_weight = "ffn_up_shexp.weight", .gguf_scales = "ffn_up_shexp.scales" },
+    .{ .hf = "down_proj", .gguf_weight = "ffn_down_shexp.weight", .gguf_scales = "ffn_down_shexp.scales" },
+};
+
+fn fuseNvfp4Experts(
+    allocator: Allocator,
+    tensors: *std.StringHashMap(TensorEntry),
+    fused: *std.StringHashMap(TensorEntry),
+    repacked_f32: *std.ArrayList([]f32),
+    shard_data: []ShardInfo,
+    config_meta: *std.StringHashMap(MetaValue),
+    owned: *std.ArrayList([]u8),
+) !void {
+    const n_layers: u32 = blk: {
+        if (config_meta.get("num_hidden_layers")) |v| {
+            switch (v) {
+                .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else return,
+                .float => |f| break :blk if (f >= 0 and f <= std.math.maxInt(u32)) @intFromFloat(f) else return,
+                else => return,
+            }
+        }
+        return;
+    };
+
+    const prefix = for (hf_prefixes) |pfx| {
+        var probe_buf: [fusion_name_buf_size]u8 = undefined;
+        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.mlp.experts.0.gate_proj.weight_packed", .{pfx}) catch null) |name| {
+            if (tensors.contains(name)) break pfx;
+        }
+        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.mlp.gate_proj.weight_packed", .{pfx}) catch null) |name| {
+            if (tensors.contains(name)) break pfx;
+        }
+        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.self_attn.q_proj.weight_packed", .{pfx}) catch null) |name| {
+            if (tensors.contains(name)) break pfx;
+        }
+    } else return;
+
+    std.log.info("[st] detected compressed-tensors NVFP4 format, fusing tensors", .{});
+
+    const n_experts: u32 = blk: {
+        inline for (.{ "n_routed_experts", "num_local_experts", "num_experts" }) |key| {
+            if (config_meta.get(key)) |v| {
+                switch (v) {
+                    .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else 0,
+                    .float => |fv| break :blk if (fv >= 0 and fv <= std.math.maxInt(u32)) @intFromFloat(fv) else 0,
+                    else => {},
+                }
+            }
+        }
+        break :blk 0;
+    };
+
+    for (0..n_layers) |li| {
+        if (n_experts > 0 and n_experts <= max_nvfp4_experts) {
+            for (ct_projections) |proj| {
+                try fuseOneProjection(allocator, tensors, fused, repacked_f32, shard_data, owned, prefix, @intCast(li), n_experts, proj.hf, proj.gguf_weight, proj.gguf_scales, true);
+            }
+            for (ct_shared_projections) |proj| {
+                try fuseSharedExpertProjection(allocator, tensors, fused, repacked_f32, shard_data, owned, prefix, @intCast(li), proj.hf, proj.gguf_weight, proj.gguf_scales);
+            }
+        }
+
+        const ct_dense_mlp = [_]struct { hf: []const u8, gguf: []const u8 }{
+            .{ .hf = "mlp.gate_proj", .gguf = "ffn_gate" },
+            .{ .hf = "mlp.up_proj", .gguf = "ffn_up" },
+            .{ .hf = "mlp.down_proj", .gguf = "ffn_down" },
+        };
+        for (ct_dense_mlp) |proj| {
+            try fuseSingleNvfp4Tensor(allocator, tensors, fused, owned, prefix, @intCast(li), proj.hf, proj.gguf);
+        }
+
+        const ct_attn_projs = [_]struct { hf: []const u8, gguf: []const u8 }{
+            .{ .hf = "self_attn.q_proj", .gguf = "attn_q" },
+            .{ .hf = "self_attn.k_proj", .gguf = "attn_k" },
+            .{ .hf = "self_attn.v_proj", .gguf = "attn_v" },
+            .{ .hf = "self_attn.o_proj", .gguf = "attn_output" },
+        };
+        for (ct_attn_projs) |proj| {
+            try fuseSingleNvfp4Tensor(allocator, tensors, fused, owned, prefix, @intCast(li), proj.hf, proj.gguf);
+        }
+
+        const ct_deltanet_projs = [_]struct { hf: []const u8, gguf: []const u8 }{
+            .{ .hf = "linear_attn.in_proj_qkv", .gguf = "attn_qkv" },
+            .{ .hf = "linear_attn.in_proj_z", .gguf = "attn_gate" },
+            .{ .hf = "linear_attn.in_proj_a", .gguf = "ssm_alpha" },
+            .{ .hf = "linear_attn.in_proj_b", .gguf = "ssm_beta" },
+            .{ .hf = "linear_attn.out_proj", .gguf = "ssm_out" },
+        };
+        for (ct_deltanet_projs) |proj| {
+            try fuseSingleNvfp4Tensor(allocator, tensors, fused, owned, prefix, @intCast(li), proj.hf, proj.gguf);
+        }
+    }
+}
+
+fn fuseSingleNvfp4Tensor(
+    allocator: Allocator,
+    tensors: *std.StringHashMap(TensorEntry),
+    fused: *std.StringHashMap(TensorEntry),
+    owned: *std.ArrayList([]u8),
+    prefix: []const u8,
+    layer: u32,
+    hf_name: []const u8,
+    gguf_component: []const u8,
+) !void {
+    var name_buf: [fusion_name_buf_size]u8 = undefined;
+    var s_buf: [fusion_name_buf_size]u8 = undefined;
+
+    const w_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.{s}.weight_packed", .{ prefix, layer, hf_name }) catch return;
+    const w_entry = tensors.get(w_name) orelse return;
+
+    const s_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.{s}.weight_scale", .{ prefix, layer, hf_name }) catch return;
+    const s_entry = tensors.get(s_name) orelse return;
+
+    const w_rows = if (w_entry.n_dims >= 1) w_entry.dims[0] else return;
+    const w_cols = if (w_entry.n_dims >= 2) w_entry.dims[1] else return;
+    const s_rows = if (s_entry.n_dims >= 1) s_entry.dims[0] else return;
+    const s_cols = if (s_entry.n_dims >= 2) s_entry.dims[1] else return;
+
+    var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
+    const gguf_w = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_component }) catch return;
+    const owned_w = try dupeString(allocator, owned, gguf_w);
+    try fused.put(owned_w, TensorEntry{
+        .shard_idx = w_entry.shard_idx,
+        .data_start = w_entry.data_start,
+        .data_end = w_entry.data_end,
+        .dtype = .nvfp4,
+        .n_dims = 2,
+        .dims = .{ w_rows, w_cols, 0, 0 },
+    });
+
+    var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
+    const gguf_s = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_component }) catch return;
+    const owned_s = try dupeString(allocator, owned, gguf_s);
+    try fused.put(owned_s, TensorEntry{
+        .shard_idx = s_entry.shard_idx,
+        .data_start = s_entry.data_start,
+        .data_end = s_entry.data_end,
+        .dtype = .fp8_e4m3,
+        .n_dims = 2,
+        .dims = .{ s_rows, s_cols, 0, 0 },
+    });
+
+    var gs_buf2: [fusion_name_buf_size]u8 = undefined;
+    const gs_name = std.fmt.bufPrint(&gs_buf2, "{s}layers.{d}.{s}.weight_global_scale", .{ prefix, layer, hf_name }) catch return;
+    if (tensors.get(gs_name)) |gs_entry| {
+        var gguf_gs_buf2: [fusion_name_buf_size]u8 = undefined;
+        const gguf_gs = std.fmt.bufPrint(&gguf_gs_buf2, "blk.{d}.{s}.global_scale", .{ layer, gguf_component }) catch return;
+        const owned_gs = try dupeString(allocator, owned, gguf_gs);
+        try fused.put(owned_gs, gs_entry);
+    }
+    var is_buf: [fusion_name_buf_size]u8 = undefined;
+    const is_name = std.fmt.bufPrint(&is_buf, "{s}layers.{d}.{s}.input_global_scale", .{ prefix, layer, hf_name }) catch return;
+    if (tensors.get(is_name)) |is_entry| {
+        var gguf_is_buf: [fusion_name_buf_size]u8 = undefined;
+        const gguf_is = std.fmt.bufPrint(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, gguf_component }) catch return;
+        const owned_is = try dupeString(allocator, owned, gguf_is);
+        try fused.put(owned_is, is_entry);
+    }
+}
+
+fn fuseOneProjection(
+    allocator: Allocator,
+    tensors: *std.StringHashMap(TensorEntry),
+    fused: *std.StringHashMap(TensorEntry),
+    repacked_f32: *std.ArrayList([]f32),
+    shard_data: []ShardInfo,
+    owned: *std.ArrayList([]u8),
+    prefix: []const u8,
+    layer: u32,
+    n_experts: u32,
+    hf_proj: []const u8,
+    gguf_weight_name: []const u8,
+    gguf_scales_name: []const u8,
+    create_global_scale: bool,
+) !void {
+    var name_buf: [fusion_name_buf_size]u8 = undefined;
+
+    const e0_weight_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_packed", .{ prefix, layer, hf_proj }) catch return;
+    const e0_w = tensors.get(e0_weight_name) orelse return;
+
+    var s_buf: [fusion_name_buf_size]u8 = undefined;
+    const e0_scale_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_scale", .{ prefix, layer, hf_proj }) catch return;
+    const e0_s = tensors.get(e0_scale_name) orelse return;
+
+    const w_rows = if (e0_w.n_dims >= 1) e0_w.dims[0] else return;
+    const w_cols = if (e0_w.n_dims >= 2) e0_w.dims[1] else return;
+    const w_bytes: usize = @as(usize, @intCast(w_rows)) * @as(usize, @intCast(w_cols));
+
+    const s_rows = if (e0_s.n_dims >= 1) e0_s.dims[0] else return;
+    const s_cols = if (e0_s.n_dims >= 2) e0_s.dims[1] else return;
+    const s_bytes: usize = @as(usize, @intCast(s_rows)) * @as(usize, @intCast(s_cols));
+
+    var contiguous = true;
+    var en_buf: [fusion_name_buf_size]u8 = undefined;
+    var sn_buf: [fusion_name_buf_size]u8 = undefined;
+    for (1..n_experts) |ei| {
+        const ei_w_name = std.fmt.bufPrint(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch {
+            contiguous = false;
+            break;
+        };
+        const ei_w = tensors.get(ei_w_name) orelse {
+            contiguous = false;
+            break;
+        };
+        if (ei_w.shard_idx != e0_w.shard_idx or
+            ei_w.data_start != e0_w.data_start + ei * w_bytes)
+        {
+            contiguous = false;
+            break;
+        }
+        const ei_s_name = std.fmt.bufPrint(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch {
+            contiguous = false;
+            break;
+        };
+        const ei_s = tensors.get(ei_s_name) orelse {
+            contiguous = false;
+            break;
+        };
+        if (ei_s.shard_idx != e0_s.shard_idx or
+            ei_s.data_start != e0_s.data_start + ei * s_bytes)
+        {
+            contiguous = false;
+            break;
+        }
+    }
+
+    if (!contiguous) {
+        const total_w = @as(usize, n_experts) * w_bytes;
+        const total_s = @as(usize, n_experts) * s_bytes;
+        const pa = std.heap.page_allocator;
+        const repacked_w = try pa.alloc(u8, total_w);
+        errdefer pa.free(repacked_w);
+        const repacked_s = try pa.alloc(u8, total_s);
+        errdefer pa.free(repacked_s);
+
+        for (0..n_experts) |ei| {
+            const ei_w_name2 = std.fmt.bufPrint(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch return;
+            const ei_w2 = tensors.get(ei_w_name2) orelse return;
+            const w_shard = shard_data[ei_w2.shard_idx];
+            if (w_shard.data.len > 0) {
+                const w_src_start = w_shard.tensor_base + ei_w2.data_start;
+                const w_src_end = w_src_start + w_bytes;
+                if (w_src_end <= w_shard.data.len) {
+                    @memcpy(repacked_w[ei * w_bytes ..][0..w_bytes], w_shard.data[w_src_start..w_src_end]);
+                }
+            }
+            const ei_s_name2 = std.fmt.bufPrint(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch return;
+            const ei_s2 = tensors.get(ei_s_name2) orelse return;
+            const s_shard = shard_data[ei_s2.shard_idx];
+            if (s_shard.data.len > 0) {
+                const s_src_start = s_shard.tensor_base + ei_s2.data_start;
+                const s_src_end = s_src_start + s_bytes;
+                if (s_src_end <= s_shard.data.len) {
+                    @memcpy(repacked_s[ei * s_bytes ..][0..s_bytes], s_shard.data[s_src_start..s_src_end]);
+                }
+            }
+        }
+
+        var gguf_w_buf2: [fusion_name_buf_size]u8 = undefined;
+        const gguf_w_name2 = std.fmt.bufPrint(&gguf_w_buf2, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
+        const owned_w_name2 = try dupeString(allocator, owned, gguf_w_name2);
+        try fused.put(owned_w_name2, TensorEntry{
+            .shard_idx = max_shard_count,
+            .data_start = @intFromPtr(repacked_w.ptr),
+            .data_end = @intFromPtr(repacked_w.ptr) + total_w,
+            .dtype = .nvfp4,
+            .n_dims = 3,
+            .dims = .{ w_rows, w_cols, n_experts, 0 },
+        });
+
+        var gguf_s_buf2: [fusion_name_buf_size]u8 = undefined;
+        const gguf_s_name2 = std.fmt.bufPrint(&gguf_s_buf2, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
+        const owned_s_name2 = try dupeString(allocator, owned, gguf_s_name2);
+        try fused.put(owned_s_name2, TensorEntry{
+            .shard_idx = max_shard_count,
+            .data_start = @intFromPtr(repacked_s.ptr),
+            .data_end = @intFromPtr(repacked_s.ptr) + total_s,
+            .dtype = .fp8_e4m3,
+            .n_dims = 3,
+            .dims = .{ s_rows, s_cols, n_experts, 0 },
+        });
+
+        if (create_global_scale) {
+            const gs_array2 = try allocator.alloc(f32, n_experts);
+            try repacked_f32.append(allocator, gs_array2);
+            var gs_buf3: [fusion_name_buf_size]u8 = undefined;
+            for (0..n_experts) |gi| {
+                const gi_gs = std.fmt.bufPrint(&gs_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                    gs_array2[gi] = 1.0;
+                    continue;
+                };
+                if (tensors.get(gi_gs)) |gs_e| {
+                    if (gs_e.shard_idx < shard_data.len and shard_data[gs_e.shard_idx].data.len > 0) {
+                        const sh = shard_data[gs_e.shard_idx];
+                        const a = sh.tensor_base + gs_e.data_start;
+                        if (a + 4 <= sh.data.len) {
+                            gs_array2[gi] = @as(*const f32, @ptrCast(@alignCast(sh.data.ptr + a))).*;
+                            continue;
+                        }
+                    }
+                }
+                gs_array2[gi] = 1.0;
+            }
+            var gguf_gs3: [fusion_name_buf_size]u8 = undefined;
+            const bn = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
+            const gsn = std.fmt.bufPrint(&gguf_gs3, "blk.{d}.{s}.global_scale", .{ layer, bn }) catch return;
+            const owned_gsn = try dupeString(allocator, owned, gsn);
+            try fused.put(owned_gsn, TensorEntry{ .shard_idx = max_shard_count, .data_start = @intFromPtr(gs_array2.ptr), .data_end = @intFromPtr(gs_array2.ptr) + n_experts * @sizeOf(f32), .dtype = .f32, .n_dims = 1, .dims = .{ n_experts, 0, 0, 0 } });
+
+            const is_array = try allocator.alloc(f32, n_experts);
+            try repacked_f32.append(allocator, is_array);
+            var is_buf3: [fusion_name_buf_size]u8 = undefined;
+            for (0..n_experts) |gi| {
+                const gi_is = std.fmt.bufPrint(&is_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                    is_array[gi] = 1.0;
+                    continue;
+                };
+                if (tensors.get(gi_is)) |is_e| {
+                    if (is_e.shard_idx < shard_data.len and shard_data[is_e.shard_idx].data.len > 0) {
+                        const sh2 = shard_data[is_e.shard_idx];
+                        const a2 = sh2.tensor_base + is_e.data_start;
+                        if (a2 + 4 <= sh2.data.len) {
+                            is_array[gi] = @as(*const f32, @ptrCast(@alignCast(sh2.data.ptr + a2))).*;
+                            continue;
+                        }
+                    }
+                }
+                is_array[gi] = 1.0;
+            }
+            var gguf_is3: [fusion_name_buf_size]u8 = undefined;
+            const isn = std.fmt.bufPrint(&gguf_is3, "blk.{d}.{s}.input_scale", .{ layer, bn }) catch return;
+            const owned_isn = try dupeString(allocator, owned, isn);
+            try fused.put(owned_isn, TensorEntry{ .shard_idx = max_shard_count, .data_start = @intFromPtr(is_array.ptr), .data_end = @intFromPtr(is_array.ptr) + n_experts * @sizeOf(f32), .dtype = .f32, .n_dims = 1, .dims = .{ n_experts, 0, 0, 0 } });
+        }
+        return;
+    }
+
+    var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
+    const gguf_w_name = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
+    const owned_w_name = try dupeString(allocator, owned, gguf_w_name);
+    try fused.put(owned_w_name, TensorEntry{
+        .shard_idx = e0_w.shard_idx,
+        .data_start = e0_w.data_start,
+        .data_end = e0_w.data_start + @as(usize, n_experts) * w_bytes,
+        .dtype = .nvfp4,
+        .n_dims = 3,
+        .dims = .{ w_rows, w_cols, n_experts, 0 },
+    });
+
+    var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
+    const gguf_s_name = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
+    const owned_s_name = try dupeString(allocator, owned, gguf_s_name);
+    try fused.put(owned_s_name, TensorEntry{
+        .shard_idx = e0_s.shard_idx,
+        .data_start = e0_s.data_start,
+        .data_end = e0_s.data_start + @as(usize, n_experts) * s_bytes,
+        .dtype = .fp8_e4m3,
+        .n_dims = 3,
+        .dims = .{ s_rows, s_cols, n_experts, 0 },
+    });
+
+    if (create_global_scale) {
+        const gs_array = try allocator.alloc(f32, n_experts);
+        try repacked_f32.append(allocator, gs_array);
+        var gs_name_buf2: [fusion_name_buf_size]u8 = undefined;
+        for (0..n_experts) |gi| {
+            const gi_gs_name = std.fmt.bufPrint(&gs_name_buf2, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                gs_array[gi] = 1.0;
+                continue;
+            };
+            if (tensors.get(gi_gs_name)) |gs_entry| {
+                if (gs_entry.shard_idx < shard_data.len and shard_data[gs_entry.shard_idx].data.len > 0) {
+                    const shard = shard_data[gs_entry.shard_idx];
+                    const abs = shard.tensor_base + gs_entry.data_start;
+                    if (abs + 4 <= shard.data.len) {
+                        gs_array[gi] = @as(*const f32, @ptrCast(@alignCast(shard.data.ptr + abs))).*;
+                        continue;
+                    }
+                }
+            }
+            gs_array[gi] = 1.0;
+        }
+
+        const is_array = try allocator.alloc(f32, n_experts);
+        try repacked_f32.append(allocator, is_array);
+        var is_buf_c: [fusion_name_buf_size]u8 = undefined;
+        for (0..n_experts) |gi| {
+            const gi_is = std.fmt.bufPrint(&is_buf_c, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                is_array[gi] = 1.0;
+                continue;
+            };
+            if (tensors.get(gi_is)) |is_e| {
+                if (is_e.shard_idx < shard_data.len and shard_data[is_e.shard_idx].data.len > 0) {
+                    const sh2 = shard_data[is_e.shard_idx];
+                    const a2 = sh2.tensor_base + is_e.data_start;
+                    if (a2 + 4 <= sh2.data.len) {
+                        is_array[gi] = @as(*const f32, @ptrCast(@alignCast(sh2.data.ptr + a2))).*;
+                        continue;
+                    }
+                }
+            }
+            is_array[gi] = 1.0;
+        }
+
+        var gguf_gs_buf: [fusion_name_buf_size]u8 = undefined;
+        const base_name = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
+        const gguf_gs_name = std.fmt.bufPrint(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base_name }) catch return;
+        const owned_gs_name = try dupeString(allocator, owned, gguf_gs_name);
+        try fused.put(owned_gs_name, TensorEntry{
+            .shard_idx = max_shard_count,
+            .data_start = @intFromPtr(gs_array.ptr),
+            .data_end = @intFromPtr(gs_array.ptr) + n_experts * @sizeOf(f32),
+            .dtype = .f32,
+            .n_dims = 1,
+            .dims = .{ n_experts, 0, 0, 0 },
+        });
+
+        var gguf_is_buf: [fusion_name_buf_size]u8 = undefined;
+        const isn = std.fmt.bufPrint(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, base_name }) catch return;
+        const owned_isn = try dupeString(allocator, owned, isn);
+        try fused.put(owned_isn, TensorEntry{
+            .shard_idx = max_shard_count,
+            .data_start = @intFromPtr(is_array.ptr),
+            .data_end = @intFromPtr(is_array.ptr) + n_experts * @sizeOf(f32),
+            .dtype = .f32,
+            .n_dims = 1,
+            .dims = .{ n_experts, 0, 0, 0 },
+        });
+    }
+}
+
+fn fuseSharedExpertProjection(
+    allocator: Allocator,
+    tensors: *std.StringHashMap(TensorEntry),
+    fused: *std.StringHashMap(TensorEntry),
+    repacked_f32: *std.ArrayList([]f32),
+    shard_data: []ShardInfo,
+    owned: *std.ArrayList([]u8),
+    prefix: []const u8,
+    layer: u32,
+    hf_proj: []const u8,
+    gguf_weight_name: []const u8,
+    gguf_scales_name: []const u8,
+) !void {
+    _ = shard_data;
+    _ = repacked_f32;
+
+    var name_buf: [fusion_name_buf_size]u8 = undefined;
+
+    const shared_prefixes = [_][]const u8{ "shared_expert", "shared_experts" };
+    for (shared_prefixes) |sp| {
+        const w_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_packed", .{ prefix, layer, sp, hf_proj }) catch continue;
+        const w_entry = tensors.get(w_name) orelse continue;
+
+        var s_buf: [fusion_name_buf_size]u8 = undefined;
+        const s_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
+        const s_entry = tensors.get(s_name) orelse continue;
+
+        var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
+        const gguf_w = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch continue;
+        const owned_w = try dupeString(allocator, owned, gguf_w);
+        try fused.put(owned_w, TensorEntry{
+            .shard_idx = w_entry.shard_idx,
+            .data_start = w_entry.data_start,
+            .data_end = w_entry.data_end,
+            .dtype = .nvfp4,
+            .n_dims = w_entry.n_dims,
+            .dims = w_entry.dims,
+        });
+
+        var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
+        const gguf_s = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch continue;
+        const owned_s = try dupeString(allocator, owned, gguf_s);
+        try fused.put(owned_s, TensorEntry{
+            .shard_idx = s_entry.shard_idx,
+            .data_start = s_entry.data_start,
+            .data_end = s_entry.data_end,
+            .dtype = .fp8_e4m3,
+            .n_dims = s_entry.n_dims,
+            .dims = s_entry.dims,
+        });
+
+        var gs_buf: [fusion_name_buf_size]u8 = undefined;
+        const gs_name = std.fmt.bufPrint(&gs_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_global_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
+        if (tensors.get(gs_name)) |gs_entry| {
+            var gguf_gs_buf: [fusion_name_buf_size]u8 = undefined;
+            const base = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
+            const gguf_gs = std.fmt.bufPrint(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base }) catch continue;
+            const owned_gs = try dupeString(allocator, owned, gguf_gs);
+            try fused.put(owned_gs, gs_entry);
+        }
+
+        break;
+    }
+}
+
+fn isSafeShardName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, name, '\\') != null) return false;
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    return true;
+}
+
+fn discoverShards(
+    allocator: Allocator,
+    dir_path: []const u8,
+    shard_list: *std.ArrayList([]const u8),
+    shard_to_idx: *std.StringHashMap(usize),
+    owned: *std.ArrayList([]u8),
+) !void {
+    const dir_z = try allocator.dupeZ(u8, dir_path);
+    defer allocator.free(dir_z);
+    const dirp = std.c.opendir(dir_z.ptr) orelse return;
+    defer _ = std.c.closedir(dirp);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer names.deinit(allocator);
+
+    while (std.c.readdir(dirp)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (!std.mem.endsWith(u8, name, ".safetensors")) continue;
+        if (std.mem.endsWith(u8, name, ".index.json.safetensors")) continue;
+        if (names.items.len >= max_shard_count) return error.InvalidSafeTensors;
+        const name_copy = try dupeString(allocator, owned, name);
+        try names.append(allocator, name_copy);
+    }
+
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    for (names.items) |name| {
+        const idx = shard_list.items.len;
+        try shard_list.append(allocator, name);
+        try shard_to_idx.put(name, idx);
+    }
+}
+
+fn closeFd(fd: std.posix.fd_t) void {
+    if (comptime @import("builtin").os.tag == .linux) {
+        _ = std.posix.system.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
+fn fileSizeFd(fd: std.posix.fd_t) ?usize {
+    if (comptime @import("builtin").os.tag == .linux) {
+        var buf: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
+        if (rc != 0) return null;
+        return @intCast(buf.size);
+    } else {
+        var s: std.posix.Stat = undefined;
+        if (std.c.fstat(fd, &s) != 0) return null;
+        return @intCast(s.size);
+    }
+}
+
+fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const fd = std.posix.system.open(path_z.ptr, .{}, @as(std.posix.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = closeFd(fd);
+    const size: usize = fileSizeFd(fd) orelse return error.FileNotFound;
+    if (size > max_json_file_size) return error.FileTooLarge;
+    const buf = try allocator.alloc(u8, size);
+    errdefer allocator.free(buf);
+    var total: usize = 0;
+    while (total < size) {
+        const n = std.posix.read(fd, buf[total..]) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return e,
+        };
+        if (n == 0) return error.UnexpectedEof;
+        total += n;
+    }
+    return buf;
+}
+
+fn dupeString(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
+    const copy = try allocator.dupe(u8, s);
+    errdefer allocator.free(copy);
+    try owned.append(allocator, copy);
+    return copy;
+}
+
+fn dupeUnescaped(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, s, '\\') == null) {
+        return dupeString(allocator, owned, s);
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            switch (s[i]) {
+                '"' => try buf.append(allocator, '"'),
+                '\\' => try buf.append(allocator, '\\'),
+                '/' => try buf.append(allocator, '/'),
+                'n' => try buf.append(allocator, '\n'),
+                't' => try buf.append(allocator, '\t'),
+                'r' => try buf.append(allocator, '\r'),
+                'b' => try buf.append(allocator, 0x08),
+                'f' => try buf.append(allocator, 0x0C),
+                'u' => {
+                    if (i + 4 < s.len) {
+                        const hex = s[i + 1 .. i + 5];
+                        const cp = std.fmt.parseInt(u16, hex, 16) catch {
+                            try buf.append(allocator, '\\');
+                            try buf.append(allocator, 'u');
+                            i += 1;
+                            continue;
+                        };
+                        i += 4;
+
+                        var codepoint: u21 = cp;
+                        if (cp >= 0xD800 and cp <= 0xDBFF) {
+                            if (i + 6 < s.len and s[i + 1] == '\\' and s[i + 2] == 'u') {
+                                const low = std.fmt.parseInt(u16, s[i + 3 .. i + 7], 16) catch 0;
+                                if (low >= 0xDC00 and low <= 0xDFFF) {
+                                    codepoint = 0x10000 + (@as(u21, cp - 0xD800) << 10) + (low - 0xDC00);
+                                    i += 6;
+                                } else {
+                                    try buf.append(allocator, '?');
+                                    i += 1;
+                                    continue;
+                                }
+                            } else {
+                                try buf.append(allocator, '?');
+                                i += 1;
+                                continue;
+                            }
+                        }
+
+                        var utf8_buf: [4]u8 = undefined;
+                        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch {
+                            try buf.append(allocator, '?');
+                            i += 1;
+                            continue;
+                        };
+                        try buf.appendSlice(allocator, utf8_buf[0..len]);
+                    } else {
+                        try buf.append(allocator, '\\');
+                        try buf.append(allocator, 'u');
+                    }
+                },
+                else => {
+                    try buf.append(allocator, '\\');
+                    try buf.append(allocator, s[i]);
+                },
+            }
+        } else {
+            try buf.append(allocator, s[i]);
+        }
+        i += 1;
+    }
+    const result = try allocator.dupe(u8, buf.items);
+    errdefer allocator.free(result);
+    try owned.append(allocator, result);
+    return result;
+}
+
+fn skipWs(json: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t' or
+        json[i] == '\n' or json[i] == '\r')) : (i += 1)
+    {}
+    return i;
+}
+
+fn expect(json: []const u8, pos: usize, ch: u8) !usize {
+    const i = skipWs(json, pos);
+    if (i >= json.len or json[i] != ch) return error.JsonUnexpected;
+    return i + 1;
+}
+
+fn parseString(json: []const u8, pos: usize) !struct { val: []const u8, next: usize } {
+    var i = skipWs(json, pos);
+    if (i >= json.len or json[i] != '"') return error.JsonExpectedString;
+    i += 1;
+    const start = i;
+    while (i < json.len and json[i] != '"') {
+        if (json[i] == '\\') {
+            i += 1;
+            if (i >= json.len) return error.JsonUnterminated;
+        }
+        i += 1;
+    }
+    if (i >= json.len) return error.JsonUnterminated;
+    return .{ .val = json[start..i], .next = i + 1 };
+}
+
+fn skipValue(json: []const u8, start_pos: usize) !usize {
+    var i = skipWs(json, start_pos);
+    if (i >= json.len) return error.JsonUnexpected;
+    switch (json[i]) {
+        '"' => {
+            i += 1;
+            while (i < json.len and json[i] != '"') {
+                if (json[i] == '\\') {
+                    i += 1;
+                    if (i >= json.len) return error.JsonUnterminated;
+                }
+                i += 1;
+            }
+            return if (i < json.len) i + 1 else error.JsonUnterminated;
+        },
+        '{', '[' => {
+            const open = json[i];
+            const close: u8 = if (open == '{') '}' else ']';
+            var depth: usize = 1;
+            i += 1;
+            while (i < json.len and depth > 0) : (i += 1) {
+                if (json[i] == open) {
+                    depth += 1;
+                    if (depth > max_json_depth) return error.JsonUnexpected;
+                } else if (json[i] == close) {
+                    depth -= 1;
+                } else if (json[i] == '"') {
+                    i += 1;
+                    while (i < json.len and json[i] != '"') {
+                        if (json[i] == '\\') {
+                            i += 1;
+                            if (i >= json.len) return error.JsonUnterminated;
+                        }
+                        i += 1;
+                    }
+                    if (i >= json.len) return error.JsonUnterminated;
+                }
+            }
+            return i;
+        },
+        else => {
+            while (i < json.len and
+                json[i] != ',' and json[i] != '}' and json[i] != ']' and
+                json[i] != ' ' and json[i] != '\n' and json[i] != '\r' and
+                json[i] != '\t') : (i += 1)
+            {}
+            return i;
+        },
+    }
+}
+
+fn parseU64Slice(s: []const u8) !u64 {
+    const trimmed = std.mem.trim(u8, s, " \t\r\n,]})");
+    if (trimmed.len > 20) return error.Overflow;
+    return std.fmt.parseUnsigned(u64, trimmed, 10);
+}
+
+fn parseDType(s: []const u8) DType {
+    if (std.mem.eql(u8, s, "F32")) return .f32;
+    if (std.mem.eql(u8, s, "F16")) return .f16;
+    if (std.mem.eql(u8, s, "BF16")) return .bf16;
+    if (std.mem.eql(u8, s, "U32")) return .mlx_q;
+    if (std.mem.eql(u8, s, "F8_E4M3")) return .fp8_e4m3;
+    if (std.mem.eql(u8, s, "U8")) return .nvfp4;
+    if (std.mem.eql(u8, s, "I32")) return .gptq;
+    return .unknown;
+}
+
+fn parseShardHeader(
+    allocator: Allocator,
+    json: []const u8,
+    shard_idx: usize,
+    tensors: *std.StringHashMap(TensorEntry),
+    owned: *std.ArrayList([]u8),
+) !void {
+    var i: usize = try expect(json, 0, '{');
+
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == '}') break;
+
+        const name_res = try parseString(json, i);
+        i = name_res.next;
+        i = try expect(json, i, ':');
+        i = skipWs(json, i);
+
+        if (std.mem.eql(u8, name_res.val, "__metadata__")) {
+            i = try skipValue(json, i);
+        } else {
+            i = try expect(json, i, '{');
+
+            var dtype: DType = .unknown;
+            var n_dims: u32 = 0;
+            var dims: [4]u64 = .{ 0, 0, 0, 0 };
+            var data_start: u64 = 0;
+            var data_end: u64 = 0;
+
+            while (true) {
+                i = skipWs(json, i);
+                if (i >= json.len or json[i] == '}') break;
+
+                const key_res = try parseString(json, i);
+                i = key_res.next;
+                i = try expect(json, i, ':');
+                i = skipWs(json, i);
+
+                if (std.mem.eql(u8, key_res.val, "dtype")) {
+                    const dt_res = try parseString(json, i);
+                    i = dt_res.next;
+                    dtype = parseDType(dt_res.val);
+                } else if (std.mem.eql(u8, key_res.val, "shape")) {
+                    i = try expect(json, i, '[');
+                    n_dims = 0;
+                    while (n_dims < 4) {
+                        i = skipWs(json, i);
+                        if (i >= json.len or json[i] == ']') break;
+                        const num_start = i;
+                        while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
+                        dims[n_dims] = try parseU64Slice(json[num_start..i]);
+                        n_dims += 1;
+                        i = skipWs(json, i);
+                        if (i < json.len and json[i] == ',') i += 1;
+                    }
+                    while (i < json.len and json[i] != ']') : (i += 1) {}
+                    if (i < json.len and json[i] == ']') i += 1;
+                } else if (std.mem.eql(u8, key_res.val, "data_offsets")) {
+                    i = try expect(json, i, '[');
+                    i = skipWs(json, i);
+                    const s0 = i;
+                    while (i < json.len and json[i] != ',') : (i += 1) {}
+                    data_start = try parseU64Slice(json[s0..i]);
+                    if (i < json.len and json[i] == ',') i += 1;
+                    i = skipWs(json, i);
+                    const s1 = i;
+                    while (i < json.len and json[i] != ']') : (i += 1) {}
+                    data_end = try parseU64Slice(json[s1..i]);
+                    if (i < json.len and json[i] == ']') i += 1;
+                } else {
+                    i = try skipValue(json, i);
+                }
+
+                i = skipWs(json, i);
+                if (i < json.len and json[i] == ',') i += 1;
+            }
+            if (i < json.len and json[i] == '}') i += 1;
+
+            if (data_end < data_start) return error.InvalidSafeTensors;
+            const owned_name = try dupeString(allocator, owned, name_res.val);
+            try tensors.put(owned_name, TensorEntry{
+                .shard_idx = shard_idx,
+                .data_start = std.math.cast(usize, data_start) orelse return error.InvalidSafeTensors,
+                .data_end = std.math.cast(usize, data_end) orelse return error.InvalidSafeTensors,
+                .dtype = dtype,
+                .n_dims = n_dims,
+                .dims = dims,
+            });
+        }
+
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+}
+
+fn parseIndexJson(
+    allocator: Allocator,
+    json: []const u8,
+    shard_list: *std.ArrayList([]const u8),
+    shard_to_idx: *std.StringHashMap(usize),
+    owned: *std.ArrayList([]u8),
+) !void {
+    var i: usize = try expect(json, 0, '{');
+
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == '}') break;
+
+        const key_res = try parseString(json, i);
+        i = key_res.next;
+        i = try expect(json, i, ':');
+        i = skipWs(json, i);
+
+        if (std.mem.eql(u8, key_res.val, "weight_map")) {
+            i = try expect(json, i, '{');
+            while (true) {
+                i = skipWs(json, i);
+                if (i >= json.len or json[i] == '}') break;
+
+                const _tname = try parseString(json, i);
+                i = _tname.next;
+                i = try expect(json, i, ':');
+
+                const shard_res = try parseString(json, i);
+                i = shard_res.next;
+
+                if (!shard_to_idx.contains(shard_res.val)) {
+                    if (!isSafeShardName(shard_res.val)) return error.InvalidSafeTensors;
+                    if (shard_list.items.len >= max_shard_count) return error.InvalidSafeTensors;
+                    const owned_shard = try dupeString(allocator, owned, shard_res.val);
+                    const idx = shard_list.items.len;
+                    try shard_list.append(allocator, owned_shard);
+                    try shard_to_idx.put(owned_shard, idx);
+                }
+
+                i = skipWs(json, i);
+                if (i < json.len and json[i] == ',') i += 1;
+            }
+            if (i < json.len and json[i] == '}') i += 1;
+        } else {
+            i = try skipValue(json, i);
+        }
+
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+}
+
+fn parseConfigJson(
+    allocator: Allocator,
+    json: []const u8,
+    meta: *std.StringHashMap(MetaValue),
+    owned: *std.ArrayList([]u8),
+) !void {
+    _ = try parseConfigObject(allocator, json, 0, meta, owned, false);
+}
+
+fn parseConfigObject(
+    allocator: Allocator,
+    json: []const u8,
+    start: usize,
+    meta: *std.StringHashMap(MetaValue),
+    owned: *std.ArrayList([]u8),
+    is_override: bool,
+) !usize {
+    var i: usize = try expect(json, start, '{');
+
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == '}') break;
+
+        const key_res = try parseString(json, i);
+        i = key_res.next;
+        i = try expect(json, i, ':');
+        i = skipWs(json, i);
+
+        if (i >= json.len) break;
+
+        if (!is_override and (std.mem.eql(u8, key_res.val, "text_config") or
+            std.mem.eql(u8, key_res.val, "quantization") or
+            std.mem.eql(u8, key_res.val, "quantization_config")) and json[i] == '{')
+        {
+            i = try parseConfigObject(allocator, json, i, meta, owned, true);
+        } else {
+            const owned_key = try dupeString(allocator, owned, key_res.val);
+
+            switch (json[i]) {
+                '"' => {
+                    const val_res = try parseString(json, i);
+                    i = val_res.next;
+                    const owned_val = try dupeString(allocator, owned, val_res.val);
+                    if (is_override or !meta.contains(owned_key))
+                        try meta.put(owned_key, .{ .string = owned_val });
+                },
+                '{' => {
+                    i = try skipValue(json, i);
+                },
+                '[' => {
+                    const arr_start = i;
+                    i += 1;
+                    i = skipWs(json, i);
+                    if (i < json.len and json[i] != ']' and json[i] != '"' and json[i] != '{' and json[i] != '[') {
+                        const num_start = i;
+                        while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
+                        if (parseU64Slice(json[num_start..i])) |u| {
+                            if (is_override or !meta.contains(owned_key))
+                                try meta.put(owned_key, .{ .uint = u });
+                        } else |_| {}
+                    }
+                    i = try skipValue(json, arr_start);
+                },
+                't' => {
+                    i = try skipValue(json, i);
+                    if (is_override or !meta.contains(owned_key))
+                        try meta.put(owned_key, .{ .bool_val = true });
+                },
+                'f' => {
+                    i = try skipValue(json, i);
+                    if (is_override or !meta.contains(owned_key))
+                        try meta.put(owned_key, .{ .bool_val = false });
+                },
+                'n' => {
+                    i = try skipValue(json, i);
+                },
+                else => {
+                    const num_start = i;
+                    while (i < json.len and json[i] != ',' and json[i] != '}' and
+                        json[i] != ' ' and json[i] != '\n' and json[i] != '\r' and
+                        json[i] != '\t') : (i += 1)
+                    {}
+                    const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
+                    if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
+                        if (is_override or !meta.contains(owned_key))
+                            try meta.put(owned_key, .{ .uint = u });
+                    } else |_| {
+                        if (std.fmt.parseFloat(f64, num_str)) |f| {
+                            if (is_override or !meta.contains(owned_key))
+                                try meta.put(owned_key, .{ .float = f });
+                        } else |_| {}
+                    }
+                },
+            }
+        }
+
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+    if (i < json.len and json[i] == '}') i += 1;
+    return i;
+}
+
+fn parseTokenizerJson(
+    allocator: Allocator,
+    json: []const u8,
+    out_vocab: *?[][]u8,
+    out_merges: *?[][]u8,
+    owned: *std.ArrayList([]u8),
+) !void {
+    var i: usize = try expect(json, 0, '{');
+
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == '}') break;
+
+        const key_res = try parseString(json, i);
+        i = key_res.next;
+        i = try expect(json, i, ':');
+        i = skipWs(json, i);
+
+        if (std.mem.eql(u8, key_res.val, "model")) {
+            i = try expect(json, i, '{');
+
+            while (true) {
+                i = skipWs(json, i);
+                if (i >= json.len or json[i] == '}') break;
+
+                const mkey_res = try parseString(json, i);
+                i = mkey_res.next;
+                i = try expect(json, i, ':');
+                i = skipWs(json, i);
+
+                if (std.mem.eql(u8, mkey_res.val, "vocab")) {
+                    i = try parseVocab(allocator, json, i, out_vocab, owned);
+                } else if (std.mem.eql(u8, mkey_res.val, "merges")) {
+                    i = try parseMerges(allocator, json, i, out_merges, owned);
+                } else {
+                    i = try skipValue(json, i);
+                }
+
+                i = skipWs(json, i);
+                if (i < json.len and json[i] == ',') i += 1;
+            }
+            if (i < json.len and json[i] == '}') i += 1;
+        } else if (std.mem.eql(u8, key_res.val, "added_tokens")) {
+            i = try parseAddedTokens(allocator, json, i, out_vocab, owned);
+        } else {
+            i = try skipValue(json, i);
+        }
+
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+}
+
+fn parseVocab(
+    allocator: Allocator,
+    json: []const u8,
+    start: usize,
+    out_vocab: *?[][]u8,
+    owned: *std.ArrayList([]u8),
+) !usize {
+    var max_id: usize = 0;
+    {
+        var vi = try expect(json, start, '{');
+        while (true) {
+            vi = skipWs(json, vi);
+            if (vi >= json.len or json[vi] == '}') break;
+            const _tok = try parseString(json, vi);
+            vi = _tok.next;
+            vi = try expect(json, vi, ':');
+            vi = skipWs(json, vi);
+            const id_s = vi;
+            while (vi < json.len and json[vi] != ',' and json[vi] != '}' and
+                json[vi] != ' ' and json[vi] != '\n' and json[vi] != '\t') : (vi += 1)
+            {}
+            if (parseU64Slice(json[id_s..vi])) |id| {
+                if (id > max_id) max_id = id;
+            } else |_| {}
+            vi = skipWs(json, vi);
+            if (vi < json.len and json[vi] == ',') vi += 1;
+        }
+    }
+
+    const vocab_size = std.math.add(usize, max_id, 1) catch return error.InvalidSafeTensors;
+    if (vocab_size > max_vocab_size) return error.InvalidSafeTensors;
+    const vocab_arr = if (out_vocab.*) |old| blk: {
+        if (old.len >= vocab_size) break :blk old;
+        const new = try allocator.alloc([]u8, vocab_size);
+        @memcpy(new[0..old.len], old);
+        for (new[old.len..]) |*slot| slot.* = @constCast(&[_]u8{});
+        allocator.free(old);
+        out_vocab.* = new;
+        break :blk new;
+    } else blk: {
+        const new = try allocator.alloc([]u8, vocab_size);
+        for (new) |*slot| slot.* = @constCast(&[_]u8{});
+        out_vocab.* = new;
+        break :blk new;
+    };
+
+    var i = try expect(json, start, '{');
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == '}') break;
+        const tok_res = try parseString(json, i);
+        i = tok_res.next;
+        i = try expect(json, i, ':');
+        i = skipWs(json, i);
+        const id_s = i;
+        while (i < json.len and json[i] != ',' and json[i] != '}' and
+            json[i] != ' ' and json[i] != '\n' and json[i] != '\t') : (i += 1)
+        {}
+        if (parseU64Slice(json[id_s..i])) |id| {
+            if (id < vocab_size) {
+                vocab_arr[id] = try dupeUnescaped(allocator, owned, tok_res.val);
+            }
+        } else |_| {}
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+    if (i < json.len and json[i] == '}') i += 1;
+
+    return i;
+}
+
+fn parseMerges(
+    allocator: Allocator,
+    json: []const u8,
+    start: usize,
+    out_merges: *?[][]u8,
+    owned: *std.ArrayList([]u8),
+) !usize {
+    var i = try expect(json, start, '[');
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == ']') break;
+
+        if (json[i] == '"') {
+            const mr = try parseString(json, i);
+            i = mr.next;
+            const owned_m = try dupeString(allocator, owned, mr.val);
+            try list.append(allocator, owned_m);
+        } else if (json[i] == '[') {
+            i += 1;
+            i = skipWs(json, i);
+            const first = try parseString(json, i);
+            i = first.next;
+            i = skipWs(json, i);
+            if (i < json.len and json[i] == ',') i += 1;
+            i = skipWs(json, i);
+            const second = try parseString(json, i);
+            i = second.next;
+            i = skipWs(json, i);
+            if (i < json.len and json[i] == ']') i += 1;
+            const joined = try std.fmt.allocPrint(allocator, "{s} {s}", .{ first.val, second.val });
+            try owned.append(allocator, joined);
+            try list.append(allocator, joined);
+        } else {
+            return error.UnexpectedToken;
+        }
+
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+    if (i < json.len and json[i] == ']') i += 1;
+
+    out_merges.* = try list.toOwnedSlice(allocator);
+    return i;
+}
+
+fn parseAddedTokens(
+    allocator: Allocator,
+    json: []const u8,
+    start: usize,
+    out_vocab: *?[][]u8,
+    owned: *std.ArrayList([]u8),
+) !usize {
+    const Entry = struct { id: usize, content: []const u8 };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(allocator);
+
+    var i = try expect(json, start, '[');
+    while (true) {
+        i = skipWs(json, i);
+        if (i >= json.len or json[i] == ']') break;
+
+        i = try expect(json, i, '{');
+        var token_id: ?usize = null;
+        var content: ?[]const u8 = null;
+        while (true) {
+            i = skipWs(json, i);
+            if (i >= json.len or json[i] == '}') break;
+            const fk = try parseString(json, i);
+            i = fk.next;
+            i = try expect(json, i, ':');
+            i = skipWs(json, i);
+
+            if (std.mem.eql(u8, fk.val, "id")) {
+                const ns = i;
+                while (i < json.len and json[i] != ',' and json[i] != '}') : (i += 1) {}
+                token_id = std.math.cast(usize, parseU64Slice(json[ns..i]) catch 0);
+            } else if (std.mem.eql(u8, fk.val, "content")) {
+                const cr = try parseString(json, i);
+                i = cr.next;
+                content = cr.val;
+            } else {
+                i = try skipValue(json, i);
+            }
+            i = skipWs(json, i);
+            if (i < json.len and json[i] == ',') i += 1;
+        }
+        if (i < json.len and json[i] == '}') i += 1;
+
+        if (token_id != null and content != null) {
+            try entries.append(allocator, .{ .id = token_id.?, .content = content.? });
+        }
+        i = skipWs(json, i);
+        if (i < json.len and json[i] == ',') i += 1;
+    }
+    if (i < json.len and json[i] == ']') i += 1;
+
+    if (entries.items.len == 0) return i;
+
+    var max_id: usize = if (out_vocab.*) |v| v.len else 0;
+    for (entries.items) |e| {
+        const id_end = std.math.add(usize, e.id, 1) catch return error.InvalidSafeTensors;
+        if (id_end > max_id) max_id = id_end;
+    }
+    if (max_id > max_vocab_size) return error.InvalidSafeTensors;
+
+    if (out_vocab.*) |old_vocab| {
+        if (max_id > old_vocab.len) {
+            const new_vocab = try allocator.alloc([]u8, max_id);
+            @memcpy(new_vocab[0..old_vocab.len], old_vocab);
+            for (new_vocab[old_vocab.len..]) |*slot| slot.* = @constCast(&[_]u8{});
+            allocator.free(old_vocab);
+            out_vocab.* = new_vocab;
+        }
+    } else {
+        const new_vocab = try allocator.alloc([]u8, max_id);
+        for (new_vocab) |*slot| slot.* = @constCast(&[_]u8{});
+        out_vocab.* = new_vocab;
+    }
+
+    const vocab = out_vocab.*.?;
+    for (entries.items) |e| {
+        if (e.id < vocab.len) {
+            vocab[e.id] = try dupeUnescaped(allocator, owned, e.content);
+        }
+    }
+
+    return i;
+}
+
+test "parseDType" {
+    try std.testing.expectEqual(DType.f32, parseDType("F32"));
+    try std.testing.expectEqual(DType.bf16, parseDType("BF16"));
+    try std.testing.expectEqual(DType.f16, parseDType("F16"));
+    try std.testing.expectEqual(DType.mlx_q, parseDType("U32"));
+    try std.testing.expectEqual(DType.nvfp4, parseDType("U8"));
+    try std.testing.expectEqual(DType.fp8_e4m3, parseDType("F8_E4M3"));
+}
+
+test "parseShardHeader basic" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"__metadata__":{"format":"mlx"},"model.embed_tokens.weight":{"dtype":"BF16","shape":[32000,4096],"data_offsets":[0,262144000]}}
+    ;
+
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try parseShardHeader(allocator, json, 0, &tensors, &owned);
+
+    try std.testing.expectEqual(@as(usize, 1), tensors.count());
+    const entry = tensors.get("model.embed_tokens.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(DType.bf16, entry.dtype);
+    try std.testing.expectEqual(@as(u32, 2), entry.n_dims);
+    try std.testing.expectEqual(@as(u64, 32000), entry.dims[0]);
+    try std.testing.expectEqual(@as(u64, 4096), entry.dims[1]);
+    try std.testing.expectEqual(@as(usize, 0), entry.data_start);
+    try std.testing.expectEqual(@as(usize, 262144000), entry.data_end);
+}
+
+test "parseConfigJson scalars" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"hidden_size":4096,"num_hidden_layers":32,"rms_norm_eps":1e-05,"model_type":"llama","tie_word_embeddings":true}
+    ;
+    var meta = std.StringHashMap(MetaValue).init(allocator);
+    defer meta.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try parseConfigJson(allocator, json, &meta, &owned);
+
+    const hs = meta.get("hidden_size") orelse return error.Missing;
+    try std.testing.expectEqual(@as(u64, 4096), hs.uint);
+
+    const mt = meta.get("model_type") orelse return error.Missing;
+    try std.testing.expectEqualStrings("llama", mt.string);
+
+    const tie = meta.get("tie_word_embeddings") orelse return error.Missing;
+    try std.testing.expect(tie.bool_val);
+}
+
+test "parseIndexJson collects shards in order" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"metadata":{},"weight_map":{"a.weight":"model-00001-of-00002.safetensors","b.weight":"model-00002-of-00002.safetensors","c.weight":"model-00001-of-00002.safetensors"}}
+    ;
+    var shard_list: std.ArrayList([]const u8) = .empty;
+    defer shard_list.deinit(allocator);
+    var shard_to_idx = std.StringHashMap(usize).init(allocator);
+    defer shard_to_idx.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try parseIndexJson(allocator, json, &shard_list, &shard_to_idx, &owned);
+
+    try std.testing.expectEqual(@as(usize, 2), shard_list.items.len);
+    try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shard_list.items[0]);
+    try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shard_list.items[1]);
+}
+
+test "parseShardHeader 5D shape" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"__metadata__":{},"vision.proj.weight":{"dtype":"BF16","shape":[1152,2,16,16,3],"data_offsets":[0,1769472]}}
+    ;
+
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try parseShardHeader(allocator, json, 0, &tensors, &owned);
+
+    try std.testing.expectEqual(@as(usize, 1), tensors.count());
+    const entry = tensors.get("vision.proj.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(DType.bf16, entry.dtype);
+    try std.testing.expectEqual(@as(u32, 4), entry.n_dims);
+    try std.testing.expectEqual(@as(u64, 1152), entry.dims[0]);
+    try std.testing.expectEqual(@as(u64, 2), entry.dims[1]);
+    try std.testing.expectEqual(@as(u64, 16), entry.dims[2]);
+    try std.testing.expectEqual(@as(u64, 16), entry.dims[3]);
+}
+
+test "dupeUnescaped surrogate pair" {
+    const allocator = std.testing.allocator;
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    const result = try dupeUnescaped(allocator, &owned, "\\uD83D\\uDE00");
+    try std.testing.expectEqualSlices(u8, "\xF0\x9F\x98\x80", result);
+}
+
+test "dupeUnescaped lone high surrogate" {
+    const allocator = std.testing.allocator;
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    const result = try dupeUnescaped(allocator, &owned, "\\uD83Dhello");
+    try std.testing.expectEqual(@as(u8, '?'), result[0]);
+}
+
+test "dupeUnescaped basic escapes" {
+    const allocator = std.testing.allocator;
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    const result_n = try dupeUnescaped(allocator, &owned, "hello\\nworld");
+    try std.testing.expectEqualSlices(u8, "hello\nworld", result_n);
+
+    const result_t = try dupeUnescaped(allocator, &owned, "a\\tb");
+    try std.testing.expectEqualSlices(u8, "a\tb", result_t);
+
+    const result_r = try dupeUnescaped(allocator, &owned, "a\\rb");
+    try std.testing.expectEqualSlices(u8, "a\rb", result_r);
+
+    const result_bs = try dupeUnescaped(allocator, &owned, "a\\\\b");
+    try std.testing.expectEqualSlices(u8, "a\\b", result_bs);
+
+    const result_q = try dupeUnescaped(allocator, &owned, "a\\\"b");
+    try std.testing.expectEqualSlices(u8, "a\"b", result_q);
+}
+
+test "ggufToHfNameIter multiple mappings" {
+    var buf: [name_buf_size]u8 = undefined;
+    var iter = ggufToHfNameIter("blk.0.ffn_gate_inp.weight", "model.");
+    const first = iter.next(&buf);
+    try std.testing.expect(first != null);
+    try std.testing.expectEqualStrings("model.layers.0.mlp.router.weight", first.?);
+    const second = iter.next(&buf);
+    try std.testing.expect(second != null);
+    try std.testing.expectEqualStrings("model.layers.0.mlp.gate.weight", second.?);
+    try std.testing.expect(iter.next(&buf) == null);
+}
+
+test "fuseNvfp4Experts creates synthetic entries" {
+    const allocator = std.testing.allocator;
+
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var config_meta = std.StringHashMap(MetaValue).init(allocator);
+    defer config_meta.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    const w_bytes: usize = 4 * 8;
+    const s_bytes: usize = 4 * 1;
+
+    const e0_w_name = try dupeString(allocator, &owned, "model.layers.0.mlp.experts.0.gate_proj.weight_packed");
+    try tensors.put(e0_w_name, TensorEntry{
+        .shard_idx = 0,
+        .data_start = 0,
+        .data_end = w_bytes,
+        .dtype = .nvfp4,
+        .n_dims = 2,
+        .dims = .{ 4, 8, 0, 0 },
+    });
+    const e1_w_name = try dupeString(allocator, &owned, "model.layers.0.mlp.experts.1.gate_proj.weight_packed");
+    try tensors.put(e1_w_name, TensorEntry{
+        .shard_idx = 0,
+        .data_start = w_bytes,
+        .data_end = 2 * w_bytes,
+        .dtype = .nvfp4,
+        .n_dims = 2,
+        .dims = .{ 4, 8, 0, 0 },
+    });
+    const e0_s_name = try dupeString(allocator, &owned, "model.layers.0.mlp.experts.0.gate_proj.weight_scale");
+    try tensors.put(e0_s_name, TensorEntry{
+        .shard_idx = 0,
+        .data_start = 2 * w_bytes,
+        .data_end = 2 * w_bytes + s_bytes,
+        .dtype = .fp8_e4m3,
+        .n_dims = 2,
+        .dims = .{ 4, 1, 0, 0 },
+    });
+    const e1_s_name = try dupeString(allocator, &owned, "model.layers.0.mlp.experts.1.gate_proj.weight_scale");
+    try tensors.put(e1_s_name, TensorEntry{
+        .shard_idx = 0,
+        .data_start = 2 * w_bytes + s_bytes,
+        .data_end = 2 * w_bytes + 2 * s_bytes,
+        .dtype = .fp8_e4m3,
+        .n_dims = 2,
+        .dims = .{ 4, 1, 0, 0 },
+    });
+
+    try config_meta.put("num_hidden_layers", .{ .uint = 1 });
+    try config_meta.put("num_local_experts", .{ .uint = 2 });
+
+    var shard_data = [_]ShardInfo{.{ .data = &.{}, .tensor_base = 0 }};
+
+    var fused = std.StringHashMap(TensorEntry).init(allocator);
+    defer fused.deinit();
+    var repacked_f32: std.ArrayList([]f32) = .empty;
+    defer {
+        for (repacked_f32.items) |s| allocator.free(s);
+        repacked_f32.deinit(allocator);
+    }
+
+    try fuseNvfp4Experts(allocator, &tensors, &fused, &repacked_f32, &shard_data, &config_meta, &owned);
+
+    const fused_w = fused.get("blk.0.ffn_gate_exps.weight") orelse return error.MissingTensor;
+    try std.testing.expectEqual(DType.nvfp4, fused_w.dtype);
+    try std.testing.expectEqual(@as(u32, 3), fused_w.n_dims);
+    try std.testing.expectEqual(@as(u64, 4), fused_w.dims[0]);
+    try std.testing.expectEqual(@as(u64, 8), fused_w.dims[1]);
+    try std.testing.expectEqual(@as(u64, 2), fused_w.dims[2]);
+    try std.testing.expectEqual(@as(usize, 0), fused_w.data_start);
+    try std.testing.expectEqual(@as(usize, 2 * w_bytes), fused_w.data_end);
+
+    const fused_s = fused.get("blk.0.ffn_gate_exps.scales") orelse return error.MissingTensor;
+    try std.testing.expectEqual(DType.fp8_e4m3, fused_s.dtype);
+    try std.testing.expectEqual(@as(u32, 3), fused_s.n_dims);
+}

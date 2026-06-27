@@ -1,0 +1,1820 @@
+// Copyright (C) 2026  Amanni
+//
+// hello@amanni.dev
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+const std = @import("std");
+const quant = @import("quant.zig");
+
+const block_size: usize = quant.quant_block_elems;
+const q8_0_block_bytes: usize = quant.q8_0_block_bytes;
+const int8_block_bytes: usize = 36;
+const nvfp4_block: usize = 16;
+const nvfp4_block_bytes: usize = 9;
+const q8_0_scale_bytes: usize = 2;
+const int8_scale_bytes: usize = 4;
+const int8_max: f32 = 127.0;
+const int8_min: f32 = -128.0;
+const e2m1_max: f32 = 6.0;
+const fp8_e4m3_max: f32 = 448.0;
+const fp8_e4m3_max_finite: u8 = 0x7E;
+const fp8_e4m3_max_biased_exp: u8 = 15;
+
+const turbo_block_size: usize = 32;
+pub const turbo2_block_bytes: usize = 10;
+pub const turbo3_block_bytes: usize = 14;
+pub const turbo4_block_bytes: usize = 18;
+const wht_inv_sqrt: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(turbo_block_size)));
+
+const lloyd_max_2bit = [4]f32{ -1.510, -0.453, 0.453, 1.510 };
+const lloyd_max_3bit = [8]f32{ -2.152, -1.344, -0.756, -0.245, 0.245, 0.756, 1.344, 2.152 };
+const lloyd_max_4bit = [16]f32{ -2.733, -2.069, -1.618, -1.256, -0.942, -0.657, -0.388, -0.128, 0.128, 0.388, 0.657, 0.942, 1.256, 1.618, 2.069, 2.733 };
+
+inline fn lloydMaxCodebook(comptime bits: u3) []const f32 {
+    return switch (bits) {
+        2 => &lloyd_max_2bit,
+        3 => &lloyd_max_3bit,
+        4 => &lloyd_max_4bit,
+        else => @compileError("TurboQuant only supports 2, 3, or 4 bits"),
+    };
+}
+
+inline fn turboBlockBytes(comptime bits: u3) usize {
+    return switch (bits) {
+        2 => turbo2_block_bytes,
+        3 => turbo3_block_bytes,
+        4 => turbo4_block_bytes,
+        else => @compileError("TurboQuant only supports 2, 3, or 4 bits"),
+    };
+}
+
+inline fn wht32(buf: *[32]f32) void {
+    comptime var stride: usize = 1;
+    inline while (stride <= 16) : (stride *= 2) {
+        comptime var i: usize = 0;
+        inline while (i < 32) : (i += stride * 2) {
+            comptime var j: usize = 0;
+            inline while (j < stride) : (j += 1) {
+                const a = buf[i + j];
+                const b = buf[i + j + stride];
+                buf[i + j] = a + b;
+                buf[i + j + stride] = a - b;
+            }
+        }
+    }
+}
+
+const planar_angles: [16]f32 = blk: {
+    var a: [16]f32 = undefined;
+    for (0..16) |i| {
+        a[i] = @as(f32, @floatFromInt(i)) * 0.19634954 + 0.3927;
+    }
+    break :blk a;
+};
+
+inline fn givensRotateForward(buf: *[32]f32) void {
+    inline for (0..16) |i| {
+        const c = @cos(planar_angles[i]);
+        const s = @sin(planar_angles[i]);
+        const x = buf[2 * i];
+        const y = buf[2 * i + 1];
+        buf[2 * i] = c * x - s * y;
+        buf[2 * i + 1] = s * x + c * y;
+    }
+}
+
+inline fn givensRotateInverse(buf: *[32]f32) void {
+    inline for (0..16) |i| {
+        const c = @cos(planar_angles[i]);
+        const s = @sin(planar_angles[i]);
+        const x = buf[2 * i];
+        const y = buf[2 * i + 1];
+        buf[2 * i] = c * x + s * y;
+        buf[2 * i + 1] = -s * x + c * y;
+    }
+}
+
+const iso_quaternions: [8][4]f32 = blk: {
+    var q: [8][4]f32 = undefined;
+    for (0..8) |i| {
+        const angle: f32 = @as(f32, @floatFromInt(i)) * 0.3927 + 0.5;
+        const half = angle * 0.5;
+        const c = @cos(half);
+        const s = @sin(half);
+        q[i] = .{ c, 0, 0, s };
+    }
+    break :blk q;
+};
+
+inline fn quatRotateForward(buf: *[32]f32) void {
+    inline for (0..8) |i| {
+        const w = iso_quaternions[i][0];
+        const qx = iso_quaternions[i][1];
+        const qy = iso_quaternions[i][2];
+        const qz = iso_quaternions[i][3];
+        const vx = buf[4 * i];
+        const vy = buf[4 * i + 1];
+        const vz = buf[4 * i + 2];
+        const vw_unused = buf[4 * i + 3];
+
+        const t0 = w * vx + qy * vz - qz * vy;
+        const t1 = w * vy + qz * vx - qx * vz;
+        const t2 = w * vz + qx * vy - qy * vx;
+        const t3 = -qx * vx - qy * vy - qz * vz;
+
+        buf[4 * i] = t0 * w + t3 * (-qx) + t1 * (-qz) - t2 * (-qy);
+        buf[4 * i + 1] = t1 * w + t3 * (-qy) + t2 * (-qx) - t0 * (-qz);
+        buf[4 * i + 2] = t2 * w + t3 * (-qz) + t0 * (-qy) - t1 * (-qx);
+        buf[4 * i + 3] = vw_unused;
+    }
+}
+
+inline fn quatRotateInverse(buf: *[32]f32) void {
+    inline for (0..8) |i| {
+        const w = iso_quaternions[i][0];
+        const qx = -iso_quaternions[i][1];
+        const qy = -iso_quaternions[i][2];
+        const qz = -iso_quaternions[i][3];
+        const vx = buf[4 * i];
+        const vy = buf[4 * i + 1];
+        const vz = buf[4 * i + 2];
+        const vw_unused = buf[4 * i + 3];
+
+        const t0 = w * vx + qy * vz - qz * vy;
+        const t1 = w * vy + qz * vx - qx * vz;
+        const t2 = w * vz + qx * vy - qy * vx;
+        const t3 = -qx * vx - qy * vy - qz * vz;
+
+        buf[4 * i] = t0 * w + t3 * (-qx) + t1 * (-qz) - t2 * (-qy);
+        buf[4 * i + 1] = t1 * w + t3 * (-qy) + t2 * (-qx) - t0 * (-qz);
+        buf[4 * i + 2] = t2 * w + t3 * (-qz) + t0 * (-qy) - t1 * (-qx);
+        buf[4 * i + 3] = vw_unused;
+    }
+}
+
+const rotor_group_size: usize = 3;
+const rotor_groups_per_block: usize = turbo_block_size / rotor_group_size;
+
+const rotor_params: [rotor_groups_per_block][4]f32 = blk: {
+    var r: [rotor_groups_per_block][4]f32 = undefined;
+    for (0..rotor_groups_per_block) |i| {
+        const angle: f32 = @as(f32, @floatFromInt(i)) * 0.314159 + 0.5;
+        const half = angle * 0.5;
+        const c = @cos(half);
+        const s = @sin(half);
+        r[i] = .{ c, s, 0, 0 };
+    }
+    break :blk r;
+};
+
+inline fn rotorForward(buf: *[32]f32) void {
+    inline for (0..rotor_groups_per_block) |g| {
+        const base = g * 3;
+        if (base + 2 >= 32) break;
+        const s = rotor_params[g][0];
+        const b12 = rotor_params[g][1];
+        const b13 = rotor_params[g][2];
+        const b23 = rotor_params[g][3];
+        const x = buf[base];
+        const y = buf[base + 1];
+        const z = buf[base + 2];
+
+        const ss = s * s;
+        const bb = b12 * b12;
+        const sb2 = 2.0 * s * b12;
+        const diag = ss - bb;
+
+        const bb13 = b13 * b13;
+        const bb23 = b23 * b23;
+
+        buf[base] = diag * x + sb2 * y + 2.0 * (b12 * b13 - s * b23) * z;
+        buf[base + 1] = -sb2 * x + diag * y + 2.0 * (s * b13 + b12 * b23) * z;
+        buf[base + 2] = 2.0 * (s * b23 - b12 * b13) * x + 2.0 * (-s * b13 - b12 * b23) * y + (ss + bb - bb13 - bb23) * z;
+    }
+}
+
+inline fn rotorInverse(buf: *[32]f32) void {
+    inline for (0..rotor_groups_per_block) |g| {
+        const base = g * 3;
+        if (base + 2 >= 32) break;
+        const s = rotor_params[g][0];
+        const b12 = -rotor_params[g][1];
+        const b13 = -rotor_params[g][2];
+        const b23 = -rotor_params[g][3];
+        const x = buf[base];
+        const y = buf[base + 1];
+        const z = buf[base + 2];
+
+        const ss = s * s;
+        const bb = b12 * b12;
+        const sb2 = 2.0 * s * b12;
+        const diag = ss - bb;
+        const bb13 = b13 * b13;
+        const bb23 = b23 * b23;
+
+        buf[base] = diag * x + sb2 * y + 2.0 * (b12 * b13 - s * b23) * z;
+        buf[base + 1] = -sb2 * x + diag * y + 2.0 * (s * b13 + b12 * b23) * z;
+        buf[base + 2] = 2.0 * (s * b23 - b12 * b13) * x + 2.0 * (-s * b13 - b12 * b23) * y + (ss + bb - bb13 - bb23) * z;
+    }
+}
+
+fn rotorStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+
+    for (0..nb) |blk_i| {
+        const base = blk_i * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+        var buf: [turbo_block_size]f32 = undefined;
+        @memcpy(buf[0..count], src[base..][0..count]);
+        for (count..turbo_block_size) |i| buf[i] = 0;
+
+        const V8n = @Vector(8, f32);
+        var norm_acc: V8n = @splat(@as(f32, 0.0));
+        inline for (0..4) |qi| {
+            const bv: V8n = buf[qi * 8 ..][0..8].*;
+            norm_acc = @mulAdd(V8n, bv, bv, norm_acc);
+        }
+        const norm = @sqrt(@reduce(.Add, norm_acc));
+        const bp = dst + blk_i * bb;
+
+        if (norm == 0) {
+            @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, 0));
+            @memset(bp[2..bb], 0);
+            continue;
+        }
+
+        const inv_norm = 1.0 / norm;
+        for (0..turbo_block_size) |i| buf[i] *= inv_norm;
+        rotorForward(&buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        for (0..turbo_block_size) |i| indices[i] = nearestCentroid(bits, buf[i]);
+        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, @floatCast(norm)));
+        packIndices(bits, bp[2..bb], &indices);
+    }
+}
+
+fn rotorDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+    var sum: f32 = 0;
+
+    for (0..nb) |blk_i| {
+        const base = blk_i * turbo_block_size;
+        const bp = kv_data + blk_i * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var q_buf: [turbo_block_size]f32 = undefined;
+        const count = @min(turbo_block_size, n - base);
+        for (0..count) |i| q_buf[i] = q_vec[base + i];
+        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        rotorForward(&q_buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
+
+        const V8 = @Vector(8, f32);
+        var acc: V8 = @splat(@as(f32, 0.0));
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const qv: V8 = q_buf[si..][0..8].*;
+            const cv: V8 = vals[si..][0..8].*;
+            acc = @mulAdd(V8, qv, cv, acc);
+        }
+        sum += norm * @reduce(.Add, acc);
+    }
+    return sum;
+}
+
+fn rotorMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+
+    for (0..nb) |blk_i| {
+        const base = blk_i * turbo_block_size;
+        const bp = kv_data + blk_i * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var buf: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| buf[i] = codebook[indices[i]];
+        rotorInverse(&buf);
+
+        const V8 = @Vector(8, f32);
+        const scale = weight * norm;
+        const scale_v: V8 = @splat(scale);
+        const count = @min(turbo_block_size, n - base);
+        var si: usize = 0;
+        while (si + 8 <= count) : (si += 8) {
+            const bv: V8 = buf[si..][0..8].*;
+            const cv: V8 = acc[base + si ..][0..8].*;
+            acc[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        }
+        while (si < count) : (si += 1) {
+            acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
+        }
+    }
+}
+
+pub const KvQuantType = enum {
+    f32,
+    f16,
+    q8_0,
+    int8,
+    fp8_e4m3,
+    nvfp4,
+    turbo2,
+    turbo3,
+    turbo4,
+    planar2,
+    planar3,
+    planar4,
+    iso2,
+    iso3,
+    iso4,
+    rotor2,
+    rotor3,
+    rotor4,
+
+    pub fn name(self: KvQuantType) []const u8 {
+        return switch (self) {
+            .f32 => "F32",
+            .f16 => "F16",
+            .q8_0 => "Q8_0",
+            .int8 => "INT8",
+            .fp8_e4m3 => "FP8",
+            .nvfp4 => "NVFP4",
+            .turbo2 => "TQ2",
+            .turbo3 => "TQ3",
+            .turbo4 => "TQ4",
+            .planar2 => "PQ2",
+            .planar3 => "PQ3",
+            .planar4 => "PQ4",
+            .iso2 => "IQ2",
+            .iso3 => "IQ3",
+            .iso4 => "IQ4",
+            .rotor2 => "RQ2",
+            .rotor3 => "RQ3",
+            .rotor4 => "RQ4",
+        };
+    }
+
+    pub fn bitsPerElement(self: KvQuantType) f32 {
+        return switch (self) {
+            .f32 => 32.0,
+            .f16 => 16.0,
+            .q8_0 => 8.5,
+            .int8 => 9.0,
+            .fp8_e4m3 => 8.0,
+            .nvfp4 => 4.5,
+            .turbo2, .planar2, .iso2, .rotor2 => 2.5,
+            .turbo3, .planar3, .iso3, .rotor3 => 3.5,
+            .turbo4, .planar4, .iso4, .rotor4 => 4.5,
+        };
+    }
+
+    pub fn isTurbo(self: KvQuantType) bool {
+        return self == .turbo2 or self == .turbo3 or self == .turbo4;
+    }
+
+    pub fn isPlanar(self: KvQuantType) bool {
+        return self == .planar2 or self == .planar3 or self == .planar4;
+    }
+
+    pub fn isIso(self: KvQuantType) bool {
+        return self == .iso2 or self == .iso3 or self == .iso4;
+    }
+
+    pub fn isRotor(self: KvQuantType) bool {
+        return self == .rotor2 or self == .rotor3 or self == .rotor4;
+    }
+
+    pub fn isRotationQuant(self: KvQuantType) bool {
+        return self.isTurbo() or self.isPlanar() or self.isIso() or self.isRotor();
+    }
+
+    pub fn turboBits(self: KvQuantType) u32 {
+        return switch (self) {
+            .turbo2, .planar2, .iso2, .rotor2 => 2,
+            .turbo3, .planar3, .iso3, .rotor3 => 3,
+            .turbo4, .planar4, .iso4, .rotor4 => 4,
+            else => 0,
+        };
+    }
+
+    pub fn turboBlockByteSize(self: KvQuantType) u32 {
+        return switch (self) {
+            .turbo2 => @intCast(turbo2_block_bytes),
+            .turbo3 => @intCast(turbo3_block_bytes),
+            .turbo4 => @intCast(turbo4_block_bytes),
+            else => 0,
+        };
+    }
+
+    pub fn fromString(s: []const u8) ?KvQuantType {
+        const eql = std.ascii.eqlIgnoreCase;
+        if (eql(s, "f32")) return .f32;
+        if (eql(s, "f16")) return .f16;
+        if (eql(s, "q8_0") or eql(s, "q8")) return .q8_0;
+        if (eql(s, "int8") or eql(s, "i8")) return .int8;
+        if (eql(s, "fp8") or eql(s, "fp8_e4m3")) return .fp8_e4m3;
+        if (eql(s, "nvfp4") or eql(s, "fp4")) return .nvfp4;
+        if (eql(s, "turbo2") or eql(s, "tq2")) return .turbo2;
+        if (eql(s, "turbo3") or eql(s, "tq3")) return .turbo3;
+        if (eql(s, "turbo4") or eql(s, "tq4")) return .turbo4;
+        if (eql(s, "planar2") or eql(s, "pq2")) return .planar2;
+        if (eql(s, "planar3") or eql(s, "pq3")) return .planar3;
+        if (eql(s, "planar4") or eql(s, "pq4")) return .planar4;
+        if (eql(s, "iso2") or eql(s, "iq2")) return .iso2;
+        if (eql(s, "iso3") or eql(s, "iq3")) return .iso3;
+        if (eql(s, "iso4") or eql(s, "iq4")) return .iso4;
+        if (eql(s, "rotor2") or eql(s, "rq2")) return .rotor2;
+        if (eql(s, "rotor3") or eql(s, "rq3")) return .rotor3;
+        if (eql(s, "rotor4") or eql(s, "rq4")) return .rotor4;
+        return null;
+    }
+};
+
+pub fn kvSliceBytes(kv_type: KvQuantType, n: usize) usize {
+    return switch (kv_type) {
+        .f32 => n * 4,
+        .f16 => n * 2,
+        .q8_0 => ((n + block_size - 1) / block_size) * q8_0_block_bytes,
+        .int8 => ((n + block_size - 1) / block_size) * int8_block_bytes,
+        .fp8_e4m3 => n,
+        .nvfp4 => ((n + nvfp4_block - 1) / nvfp4_block) * nvfp4_block_bytes,
+        .turbo2, .planar2, .iso2, .rotor2 => ((n + turbo_block_size - 1) / turbo_block_size) * turbo2_block_bytes,
+        .turbo3, .planar3, .iso3, .rotor3 => ((n + turbo_block_size - 1) / turbo_block_size) * turbo3_block_bytes,
+        .turbo4, .planar4, .iso4, .rotor4 => ((n + turbo_block_size - 1) / turbo_block_size) * turbo4_block_bytes,
+    };
+}
+
+pub fn kvByteOffset(kv_type: KvQuantType, i: usize) usize {
+    return switch (kv_type) {
+        .f32 => i * 4,
+        .f16 => i * 2,
+        .q8_0 => (i / block_size) * q8_0_block_bytes,
+        .int8 => (i / block_size) * int8_block_bytes,
+        .fp8_e4m3 => i,
+        .nvfp4 => (i / nvfp4_block) * nvfp4_block_bytes,
+        .turbo2, .planar2, .iso2, .rotor2 => (i / turbo_block_size) * turbo2_block_bytes,
+        .turbo3, .planar3, .iso3, .rotor3 => (i / turbo_block_size) * turbo3_block_bytes,
+        .turbo4, .planar4, .iso4, .rotor4 => (i / turbo_block_size) * turbo4_block_bytes,
+    };
+}
+
+pub fn kvStore(dst: [*]u8, src: [*]const f32, n: usize, kv_type: KvQuantType) void {
+    switch (kv_type) {
+        .f32 => storeF32(dst, src, n),
+        .f16 => storeF16(dst, src, n),
+        .q8_0 => storeQ8_0(dst, src, n),
+        .int8 => storeInt8(dst, src, n),
+        .fp8_e4m3 => storeFp8(dst, src, n),
+        .nvfp4 => storeNvfp4(dst, src, n),
+        .turbo2 => turboStore(2, dst, src, n),
+        .turbo3 => turboStore(3, dst, src, n),
+        .turbo4 => turboStore(4, dst, src, n),
+        .planar2 => planarStore(2, dst, src, n),
+        .planar3 => planarStore(3, dst, src, n),
+        .planar4 => planarStore(4, dst, src, n),
+        .iso2 => isoStore(2, dst, src, n),
+        .iso3 => isoStore(3, dst, src, n),
+        .iso4 => isoStore(4, dst, src, n),
+        .rotor2 => rotorStore(2, dst, src, n),
+        .rotor3 => rotorStore(3, dst, src, n),
+        .rotor4 => rotorStore(4, dst, src, n),
+    }
+}
+
+fn storeF32(dst: [*]u8, src: [*]const f32, n: usize) void {
+    @memcpy(dst[0 .. n * 4], @as([*]const u8, @ptrCast(src))[0 .. n * 4]);
+}
+
+fn storeF16(dst: [*]u8, src: [*]const f32, n: usize) void {
+    const out: [*]u16 = @ptrCast(@alignCast(dst));
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const v: @Vector(8, f32) = src[i..][0..8].*;
+        out[i..][0..8].* = @bitCast(@as(@Vector(8, f16), @floatCast(v)));
+    }
+    while (i < n) : (i += 1) {
+        out[i] = @bitCast(@as(f16, @floatCast(src[i])));
+    }
+}
+
+fn storeQ8_0(dst: [*]u8, src: [*]const f32, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    for (0..nb) |b| {
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var amax_v: V8 = @splat(@as(f32, 0.0));
+        var ai: usize = 0;
+        while (ai + 8 <= count) : (ai += 8) {
+            const v: V8 = src[base + ai ..][0..8].*;
+            amax_v = @max(amax_v, @abs(v));
+        }
+        var amax = @reduce(.Max, amax_v);
+        while (ai < count) : (ai += 1) amax = @max(amax, @abs(src[base + ai]));
+        const scale: f16 = if (amax > 0) @floatCast(amax / int8_max) else 0;
+        const inv_scale: f32 = if (amax > 0) int8_max / amax else 0;
+        const bp = dst + b * q8_0_block_bytes;
+        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(scale);
+        for (0..count) |i| {
+            const v = src[base + i] * inv_scale;
+            bp[q8_0_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+        }
+        for (count..block_size) |i| bp[q8_0_scale_bytes + i] = 0;
+    }
+}
+
+fn storeInt8(dst: [*]u8, src: [*]const f32, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    for (0..nb) |b| {
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var amax_v: V8 = @splat(@as(f32, 0.0));
+        var ai: usize = 0;
+        while (ai + 8 <= count) : (ai += 8) {
+            const v: V8 = src[base + ai ..][0..8].*;
+            amax_v = @max(amax_v, @abs(v));
+        }
+        var amax = @reduce(.Max, amax_v);
+        while (ai < count) : (ai += 1) amax = @max(amax, @abs(src[base + ai]));
+        const scale: f32 = if (amax > 0) amax / int8_max else 0;
+        const inv_scale: f32 = if (amax > 0) int8_max / amax else 0;
+        const bp = dst + b * int8_block_bytes;
+        @as(*align(1) f32, @ptrCast(bp)).* = scale;
+        for (0..count) |i| {
+            const v = src[base + i] * inv_scale;
+            bp[int8_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+        }
+        for (count..block_size) |i| bp[int8_scale_bytes + i] = 0;
+    }
+}
+
+fn storeFp8(dst: [*]u8, src: [*]const f32, n: usize) void {
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        inline for (0..8) |j| {
+            dst[i + j] = f32ToFp8E4M3(src[i + j]);
+        }
+    }
+    while (i < n) : (i += 1) {
+        dst[i] = f32ToFp8E4M3(src[i]);
+    }
+}
+
+fn storeNvfp4(dst: [*]u8, src: [*]const f32, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    for (0..nb) |b| {
+        const base = b * nvfp4_block;
+        const count = @min(nvfp4_block, n - base);
+        var amax_v: V8 = @splat(@as(f32, 0.0));
+        var ai: usize = 0;
+        while (ai + 8 <= count) : (ai += 8) {
+            const v: V8 = src[base + ai ..][0..8].*;
+            amax_v = @max(amax_v, @abs(v));
+        }
+        var amax = @reduce(.Max, amax_v);
+        while (ai < count) : (ai += 1) amax = @max(amax, @abs(src[base + ai]));
+        const scale_f32: f32 = if (amax > 0) amax / e2m1_max else 0;
+        const scale_fp8 = f32ToFp8E4M3(scale_f32);
+        const inv_scale: f32 = if (amax > 0) e2m1_max / amax else 0;
+
+        const bp = dst + b * nvfp4_block_bytes;
+        bp[0] = scale_fp8;
+        for (0..8) |pair| {
+            const idx0 = pair * 2;
+            const idx1 = idx0 + 1;
+            const v0: f32 = if (idx0 < count) src[base + idx0] * inv_scale else 0;
+            const v1: f32 = if (idx1 < count) src[base + idx1] * inv_scale else 0;
+            const n0 = f32ToE2M1(v0);
+            const n1 = f32ToE2M1(v1);
+            bp[1 + pair] = n0 | (n1 << 4);
+        }
+    }
+}
+
+pub fn kvDot(q_vec: [*]const f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) f32 {
+    return switch (kv_type) {
+        .f32 => dotF32(q_vec, kv_data, n),
+        .f16 => dotF16(q_vec, kv_data, n),
+        .q8_0 => dotQ8_0(q_vec, kv_data, n),
+        .int8 => dotInt8(q_vec, kv_data, n),
+        .fp8_e4m3 => dotFp8(q_vec, kv_data, n),
+        .nvfp4 => dotNvfp4(q_vec, kv_data, n),
+        .turbo2 => turboDot(2, q_vec, kv_data, n),
+        .turbo3 => turboDot(3, q_vec, kv_data, n),
+        .turbo4 => turboDot(4, q_vec, kv_data, n),
+        .planar2 => planarDot(2, q_vec, kv_data, n),
+        .planar3 => planarDot(3, q_vec, kv_data, n),
+        .planar4 => planarDot(4, q_vec, kv_data, n),
+        .iso2 => isoDot(2, q_vec, kv_data, n),
+        .iso3 => isoDot(3, q_vec, kv_data, n),
+        .iso4 => isoDot(4, q_vec, kv_data, n),
+        .rotor2 => rotorDot(2, q_vec, kv_data, n),
+        .rotor3 => rotorDot(3, q_vec, kv_data, n),
+        .rotor4 => rotorDot(4, q_vec, kv_data, n),
+    };
+}
+
+fn dotF32(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const kv: [*]const f32 = @ptrCast(@alignCast(kv_data));
+    const V8 = @Vector(8, f32);
+    var acc: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const qv: V8 = q_vec[i..][0..8].*;
+        const kv_v: V8 = kv[i..][0..8].*;
+        acc = @mulAdd(V8, qv, kv_v, acc);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < n) : (i += 1) sum = @mulAdd(f32, q_vec[i], kv[i], sum);
+    return sum;
+}
+
+fn dotF16(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const kv: [*]const u16 = @ptrCast(@alignCast(kv_data));
+    const V8 = @Vector(8, f32);
+    var acc: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const qv: V8 = q_vec[i..][0..8].*;
+        const kv_v: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i..][0..8].*)));
+        acc = @mulAdd(V8, qv, kv_v, acc);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < n) : (i += 1) {
+        sum = @mulAdd(f32, q_vec[i], @as(f32, @floatCast(@as(f16, @bitCast(kv[i])))), sum);
+    }
+    return sum;
+}
+
+fn dotQ8_0(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    var sum: f32 = 0;
+    for (0..nb) |b| {
+        const bp = kv_data + b * q8_0_block_bytes;
+        const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var acc: V8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const qv: V8 = q_vec[base + i ..][0..8].*;
+            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + q8_0_scale_bytes + i)[0..8].*)));
+            acc = @mulAdd(V8, qv, val_v, acc);
+        }
+        var block_sum: f32 = @reduce(.Add, acc);
+        while (i < count) : (i += 1) {
+            const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[q8_0_scale_bytes + i])));
+            block_sum = @mulAdd(f32, q_vec[base + i], val, block_sum);
+        }
+        sum = @mulAdd(f32, scale, block_sum, sum);
+    }
+    return sum;
+}
+
+fn dotInt8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    var sum: f32 = 0;
+    for (0..nb) |b| {
+        const bp = kv_data + b * int8_block_bytes;
+        const scale: f32 = @as(*align(1) const f32, @ptrCast(bp)).*;
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var acc: V8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const qv: V8 = q_vec[base + i ..][0..8].*;
+            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + int8_scale_bytes + i)[0..8].*)));
+            acc = @mulAdd(V8, qv, val_v, acc);
+        }
+        var block_sum: f32 = @reduce(.Add, acc);
+        while (i < count) : (i += 1) {
+            const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[int8_scale_bytes + i])));
+            block_sum = @mulAdd(f32, q_vec[base + i], val, block_sum);
+        }
+        sum = @mulAdd(f32, scale, block_sum, sum);
+    }
+    return sum;
+}
+
+fn dotFp8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const V8 = @Vector(8, f32);
+    var acc: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const qv: V8 = q_vec[i..][0..8].*;
+        var kv_v: V8 = undefined;
+        inline for (0..8) |j| {
+            kv_v[j] = quant.fp8e4m3ToF32(kv_data[i + j]);
+        }
+        acc = @mulAdd(V8, qv, kv_v, acc);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < n) : (i += 1) {
+        sum = @mulAdd(f32, q_vec[i], quant.fp8e4m3ToF32(kv_data[i]), sum);
+    }
+    return sum;
+}
+
+fn dotNvfp4(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const V8 = @Vector(8, f32);
+    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    var sum: f32 = 0;
+    for (0..nb) |b| {
+        const bp = kv_data + b * nvfp4_block_bytes;
+        const scale: f32 = quant.fp8e4m3ToF32(bp[0]);
+        const base = b * nvfp4_block;
+        const count = @min(nvfp4_block, n - base);
+        var vals: [nvfp4_block]f32 = undefined;
+        inline for (0..8) |pair| {
+            const byte = bp[1 + pair];
+            vals[pair * 2] = quant.mxfp4Lookup(byte & 0x0F);
+            vals[pair * 2 + 1] = quant.mxfp4Lookup(byte >> 4);
+        }
+        var acc: V8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const qv: V8 = q_vec[base + i ..][0..8].*;
+            const vv: V8 = vals[i..][0..8].*;
+            acc = @mulAdd(V8, qv, vv, acc);
+        }
+        var block_sum: f32 = @reduce(.Add, acc);
+        while (i < count) : (i += 1) {
+            block_sum = @mulAdd(f32, q_vec[base + i], vals[i], block_sum);
+        }
+        sum = @mulAdd(f32, scale, block_sum, sum);
+    }
+    return sum;
+}
+
+pub fn kvMulAccum(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) void {
+    switch (kv_type) {
+        .f32 => mulAccF32(acc, weight, kv_data, n),
+        .f16 => mulAccF16(acc, weight, kv_data, n),
+        .q8_0 => mulAccQ8_0(acc, weight, kv_data, n),
+        .int8 => mulAccInt8(acc, weight, kv_data, n),
+        .fp8_e4m3 => mulAccFp8(acc, weight, kv_data, n),
+        .nvfp4 => mulAccNvfp4(acc, weight, kv_data, n),
+        .turbo2 => turboMulAccum(2, acc, weight, kv_data, n),
+        .turbo3 => turboMulAccum(3, acc, weight, kv_data, n),
+        .turbo4 => turboMulAccum(4, acc, weight, kv_data, n),
+        .planar2 => planarMulAccum(2, acc, weight, kv_data, n),
+        .planar3 => planarMulAccum(3, acc, weight, kv_data, n),
+        .planar4 => planarMulAccum(4, acc, weight, kv_data, n),
+        .iso2 => isoMulAccum(2, acc, weight, kv_data, n),
+        .iso3 => isoMulAccum(3, acc, weight, kv_data, n),
+        .iso4 => isoMulAccum(4, acc, weight, kv_data, n),
+        .rotor2 => rotorMulAccum(2, acc, weight, kv_data, n),
+        .rotor3 => rotorMulAccum(3, acc, weight, kv_data, n),
+        .rotor4 => rotorMulAccum(4, acc, weight, kv_data, n),
+    }
+}
+
+fn mulAccF32(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const kv: [*]const f32 = @ptrCast(@alignCast(kv_data));
+    const V8 = @Vector(8, f32);
+    const wv: V8 = @splat(weight);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const cur: V8 = acc[i..][0..8].*;
+        const kv_v: V8 = kv[i..][0..8].*;
+        acc[i..][0..8].* = @mulAdd(V8, wv, kv_v, cur);
+    }
+    while (i < n) : (i += 1) acc[i] = @mulAdd(f32, weight, kv[i], acc[i]);
+}
+
+fn mulAccF16(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const kv: [*]const u16 = @ptrCast(@alignCast(kv_data));
+    const V8 = @Vector(8, f32);
+    const wv: V8 = @splat(weight);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const cur: V8 = acc[i..][0..8].*;
+        const kv_v: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i..][0..8].*)));
+        acc[i..][0..8].* = @mulAdd(V8, wv, kv_v, cur);
+    }
+    while (i < n) : (i += 1) {
+        acc[i] = @mulAdd(f32, weight, @as(f32, @floatCast(@as(f16, @bitCast(kv[i])))), acc[i]);
+    }
+}
+
+fn mulAccQ8_0(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    for (0..nb) |b| {
+        const bp = kv_data + b * q8_0_block_bytes;
+        const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        const ws_v: V8 = @splat(weight * scale);
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const cur: V8 = acc[base + i ..][0..8].*;
+            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + q8_0_scale_bytes + i)[0..8].*)));
+            acc[base + i ..][0..8].* = @mulAdd(V8, ws_v, val_v, cur);
+        }
+        const ws = weight * scale;
+        while (i < count) : (i += 1) {
+            acc[base + i] = @mulAdd(f32, ws, @as(f32, @floatFromInt(@as(i8, @bitCast(bp[q8_0_scale_bytes + i])))), acc[base + i]);
+        }
+    }
+}
+
+fn mulAccInt8(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + block_size - 1) / block_size;
+    for (0..nb) |b| {
+        const bp = kv_data + b * int8_block_bytes;
+        const scale: f32 = @as(*align(1) const f32, @ptrCast(bp)).*;
+        const ws_v: V8 = @splat(weight * scale);
+        const base = b * block_size;
+        const count = @min(block_size, n - base);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const cur: V8 = acc[base + i ..][0..8].*;
+            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + int8_scale_bytes + i)[0..8].*)));
+            acc[base + i ..][0..8].* = @mulAdd(V8, ws_v, val_v, cur);
+        }
+        const ws = weight * scale;
+        while (i < count) : (i += 1) {
+            acc[base + i] = @mulAdd(f32, ws, @as(f32, @floatFromInt(@as(i8, @bitCast(bp[int8_scale_bytes + i])))), acc[base + i]);
+        }
+    }
+}
+
+fn mulAccFp8(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const wv: V8 = @splat(weight);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const cur: V8 = acc[i..][0..8].*;
+        var kv_v: V8 = undefined;
+        inline for (0..8) |j| {
+            kv_v[j] = quant.fp8e4m3ToF32(kv_data[i + j]);
+        }
+        acc[i..][0..8].* = @mulAdd(V8, wv, kv_v, cur);
+    }
+    while (i < n) : (i += 1) {
+        acc[i] = @mulAdd(f32, weight, quant.fp8e4m3ToF32(kv_data[i]), acc[i]);
+    }
+}
+
+fn mulAccNvfp4(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const V8 = @Vector(8, f32);
+    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    for (0..nb) |b| {
+        const bp = kv_data + b * nvfp4_block_bytes;
+        const scale: f32 = quant.fp8e4m3ToF32(bp[0]);
+        const ws = weight * scale;
+        const base = b * nvfp4_block;
+        const count = @min(nvfp4_block, n - base);
+        var vals: [nvfp4_block]f32 = undefined;
+        inline for (0..8) |pair| {
+            const byte = bp[1 + pair];
+            vals[pair * 2] = quant.mxfp4Lookup(byte & 0x0F);
+            vals[pair * 2 + 1] = quant.mxfp4Lookup(byte >> 4);
+        }
+        const ws_v: V8 = @splat(ws);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const cur: V8 = acc[base + i ..][0..8].*;
+            const vv: V8 = vals[i..][0..8].*;
+            acc[base + i ..][0..8].* = @mulAdd(V8, ws_v, vv, cur);
+        }
+        while (i < count) : (i += 1) {
+            acc[base + i] = @mulAdd(f32, ws, vals[i], acc[base + i]);
+        }
+    }
+}
+
+fn turboStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+
+        var buf: [turbo_block_size]f32 = undefined;
+        @memcpy(buf[0..count], src[base..][0..count]);
+        for (count..turbo_block_size) |i| buf[i] = 0;
+        const V8n = @Vector(8, f32);
+        var norm_acc: V8n = @splat(@as(f32, 0.0));
+        inline for (0..4) |qi| {
+            const bv: V8n = buf[qi * 8 ..][0..8].*;
+            norm_acc = @mulAdd(V8n, bv, bv, norm_acc);
+        }
+        const norm_sq = @reduce(.Add, norm_acc);
+
+        const norm = @sqrt(norm_sq);
+        const bp = dst + blk * bb;
+
+        if (norm == 0) {
+            @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, 0));
+            @memset(bp[2..bb], 0);
+            continue;
+        }
+
+        wht32(&buf);
+
+        const V8 = @Vector(8, f32);
+        const combined_scale: V8 = @splat(wht_inv_sqrt / norm);
+        comptime var vi: usize = 0;
+        inline while (vi + 8 <= turbo_block_size) : (vi += 8) {
+            buf[vi..][0..8].* = @as(V8, buf[vi..][0..8].*) * combined_scale;
+        }
+
+        var indices: [turbo_block_size]u8 = undefined;
+        for (0..turbo_block_size) |i| {
+            indices[i] = nearestCentroid(bits, buf[i]);
+        }
+
+        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, @floatCast(norm)));
+
+        packIndices(bits, bp[2..bb], &indices);
+    }
+}
+
+fn planarStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+        var buf: [turbo_block_size]f32 = undefined;
+        @memcpy(buf[0..count], src[base..][0..count]);
+        for (count..turbo_block_size) |i| buf[i] = 0;
+
+        const V8n = @Vector(8, f32);
+        var norm_acc: V8n = @splat(@as(f32, 0.0));
+        inline for (0..4) |qi| {
+            const bv: V8n = buf[qi * 8 ..][0..8].*;
+            norm_acc = @mulAdd(V8n, bv, bv, norm_acc);
+        }
+        const norm = @sqrt(@reduce(.Add, norm_acc));
+        const bp = dst + blk * bb;
+
+        if (norm == 0) {
+            @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, 0));
+            @memset(bp[2..bb], 0);
+            continue;
+        }
+
+        const inv_norm = 1.0 / norm;
+        for (0..turbo_block_size) |i| buf[i] *= inv_norm;
+
+        givensRotateForward(&buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        for (0..turbo_block_size) |i| indices[i] = nearestCentroid(bits, buf[i]);
+        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, @floatCast(norm)));
+        packIndices(bits, bp[2..bb], &indices);
+    }
+}
+
+fn isoStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+        var buf: [turbo_block_size]f32 = undefined;
+        @memcpy(buf[0..count], src[base..][0..count]);
+        for (count..turbo_block_size) |i| buf[i] = 0;
+
+        const V8n = @Vector(8, f32);
+        var norm_acc: V8n = @splat(@as(f32, 0.0));
+        inline for (0..4) |qi| {
+            const bv: V8n = buf[qi * 8 ..][0..8].*;
+            norm_acc = @mulAdd(V8n, bv, bv, norm_acc);
+        }
+        const norm = @sqrt(@reduce(.Add, norm_acc));
+        const bp = dst + blk * bb;
+
+        if (norm == 0) {
+            @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, 0));
+            @memset(bp[2..bb], 0);
+            continue;
+        }
+
+        const inv_norm = 1.0 / norm;
+        for (0..turbo_block_size) |i| buf[i] *= inv_norm;
+
+        quatRotateForward(&buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        for (0..turbo_block_size) |i| indices[i] = nearestCentroid(bits, buf[i]);
+        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, @floatCast(norm)));
+        packIndices(bits, bp[2..bb], &indices);
+    }
+}
+
+inline fn nearestCentroid(comptime bits: u3, val: f32) u8 {
+    const codebook = lloydMaxCodebook(bits);
+    const n_centroids = @as(usize, 1) << bits;
+    const bounds = comptime blk: {
+        var b: [n_centroids - 1]f32 = undefined;
+        for (0..n_centroids - 1) |i| {
+            b[i] = (codebook[i] + codebook[i + 1]) * 0.5;
+        }
+        break :blk b;
+    };
+    var lo: usize = 0;
+    var hi: usize = bounds.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (val > bounds[mid]) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return @intCast(lo);
+}
+
+inline fn packIndices(comptime bits: u3, dst: []u8, indices: *const [32]u8) void {
+    @memset(dst, 0);
+    if (bits == 2) {
+        for (0..32) |i| {
+            const byte_idx = i / 4;
+            const bit_off: u3 = @intCast((i % 4) * 2);
+            dst[byte_idx] |= @as(u8, indices[i] & 0x03) << bit_off;
+        }
+    } else if (bits == 4) {
+        for (0..32) |i| {
+            const byte_idx = i / 2;
+            const bit_off: u3 = @intCast((i % 2) * 4);
+            dst[byte_idx] |= @as(u8, indices[i] & 0x0F) << bit_off;
+        }
+    } else {
+        for (0..32) |i| {
+            const bit_pos = i * bits;
+            const byte_idx = bit_pos / 8;
+            const bit_off: u3 = @intCast(bit_pos % 8);
+            const bit_off_wide: u4 = bit_off;
+            const mask = (@as(u8, 1) << bits) - 1;
+            dst[byte_idx] |= @as(u8, indices[i] & mask) << bit_off;
+            if (bit_off_wide + bits > 8) {
+                const overflow: u4 = bit_off_wide + bits - 8;
+                dst[byte_idx + 1] |= @as(u8, indices[i] & mask) >> @as(u3, @intCast(bits - overflow));
+            }
+        }
+    }
+}
+
+inline fn unpackIndices(comptime bits: u3, src: []const u8, indices: *[32]u8) void {
+    if (bits == 2) {
+        for (0..32) |i| {
+            const byte_idx = i / 4;
+            const bit_off: u3 = @intCast((i % 4) * 2);
+            indices[i] = (src[byte_idx] >> bit_off) & 0x03;
+        }
+    } else if (bits == 4) {
+        for (0..32) |i| {
+            const byte_idx = i / 2;
+            const bit_off: u3 = @intCast((i % 2) * 4);
+            indices[i] = (src[byte_idx] >> bit_off) & 0x0F;
+        }
+    } else {
+        const mask: u8 = (@as(u8, 1) << bits) - 1;
+        for (0..32) |i| {
+            const bit_pos = i * bits;
+            const byte_idx = bit_pos / 8;
+            const bit_off: u3 = @intCast(bit_pos % 8);
+            const bit_off_wide: u4 = bit_off;
+            var val = src[byte_idx] >> bit_off;
+            if (bit_off_wide + bits > 8) {
+                val |= src[byte_idx + 1] << @as(u3, @intCast(8 - bit_off_wide));
+            }
+            indices[i] = val & mask;
+        }
+    }
+}
+
+fn turboDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+
+    var sum: f32 = 0;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var q_buf: [turbo_block_size]f32 = undefined;
+        const count = @min(turbo_block_size, n - base);
+        for (0..count) |i| q_buf[i] = q_vec[base + i];
+        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        wht32(&q_buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| {
+            vals[i] = codebook[indices[i]];
+        }
+        const V8 = @Vector(8, f32);
+        var acc: V8 = @splat(@as(f32, 0.0));
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const qv: V8 = q_buf[si..][0..8].*;
+            const cv: V8 = vals[si..][0..8].*;
+            acc = @mulAdd(V8, qv, cv, acc);
+        }
+
+        sum += norm * @reduce(.Add, acc) * wht_inv_sqrt;
+    }
+
+    return sum;
+}
+
+fn planarDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+    var sum: f32 = 0;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var q_buf: [turbo_block_size]f32 = undefined;
+        const count = @min(turbo_block_size, n - base);
+        for (0..count) |i| q_buf[i] = q_vec[base + i];
+        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        givensRotateForward(&q_buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
+
+        const V8 = @Vector(8, f32);
+        var acc: V8 = @splat(@as(f32, 0.0));
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const qv: V8 = q_buf[si..][0..8].*;
+            const cv: V8 = vals[si..][0..8].*;
+            acc = @mulAdd(V8, qv, cv, acc);
+        }
+        sum += norm * @reduce(.Add, acc);
+    }
+    return sum;
+}
+
+fn isoDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+    var sum: f32 = 0;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var q_buf: [turbo_block_size]f32 = undefined;
+        const count = @min(turbo_block_size, n - base);
+        for (0..count) |i| q_buf[i] = q_vec[base + i];
+        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        quatRotateForward(&q_buf);
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
+
+        const V8 = @Vector(8, f32);
+        var acc: V8 = @splat(@as(f32, 0.0));
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const qv: V8 = q_buf[si..][0..8].*;
+            const cv: V8 = vals[si..][0..8].*;
+            acc = @mulAdd(V8, qv, cv, acc);
+        }
+        sum += norm * @reduce(.Add, acc);
+    }
+    return sum;
+}
+
+fn turboMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var buf: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| {
+            buf[i] = codebook[indices[i]];
+        }
+
+        wht32(&buf);
+
+        const V8 = @Vector(8, f32);
+        const scale = weight * norm * wht_inv_sqrt;
+        const scale_v: V8 = @splat(scale);
+        const count = @min(turbo_block_size, n - base);
+        var si: usize = 0;
+        while (si + 8 <= count) : (si += 8) {
+            const bv: V8 = buf[si..][0..8].*;
+            const cv: V8 = acc[base + si ..][0..8].*;
+            acc[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        }
+        while (si < count) : (si += 1) {
+            acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
+        }
+    }
+}
+
+fn planarMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var buf: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| buf[i] = codebook[indices[i]];
+
+        givensRotateInverse(&buf);
+
+        const V8 = @Vector(8, f32);
+        const scale = weight * norm;
+        const scale_v: V8 = @splat(scale);
+        const count = @min(turbo_block_size, n - base);
+        var si: usize = 0;
+        while (si + 8 <= count) : (si += 8) {
+            const bv: V8 = buf[si..][0..8].*;
+            const cv: V8 = acc[base + si ..][0..8].*;
+            acc[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        }
+        while (si < count) : (si += 1) {
+            acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
+        }
+    }
+}
+
+fn isoMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const bb = comptime turboBlockBytes(bits);
+    const codebook = comptime lloydMaxCodebook(bits);
+    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const data_bytes = comptime bb - 2;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
+
+        var buf: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| buf[i] = codebook[indices[i]];
+
+        quatRotateInverse(&buf);
+
+        const V8 = @Vector(8, f32);
+        const scale = weight * norm;
+        const scale_v: V8 = @splat(scale);
+        const count = @min(turbo_block_size, n - base);
+        var si: usize = 0;
+        while (si + 8 <= count) : (si += 8) {
+            const bv: V8 = buf[si..][0..8].*;
+            const cv: V8 = acc[base + si ..][0..8].*;
+            acc[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        }
+        while (si < count) : (si += 1) {
+            acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
+        }
+    }
+}
+
+fn f32ToFp8E4M3(val: f32) u8 {
+    const bits: u32 = @bitCast(val);
+    const sign: u8 = @truncate(bits >> 31);
+    const abs_val = @abs(val);
+
+    if (abs_val == 0) return sign << 7;
+    if (!std.math.isFinite(abs_val)) return (sign << 7) | fp8_e4m3_max_finite;
+
+    const clamped = @min(abs_val, fp8_e4m3_max);
+
+    const f32_bits: u32 = @bitCast(clamped);
+    const f32_exp: i32 = @as(i32, @intCast((f32_bits >> 23) & 0xFF)) - 127;
+    const f32_mant: u32 = f32_bits & 0x7FFFFF;
+
+    const e4m3_exp = f32_exp + 7;
+
+    if (e4m3_exp <= 0) {
+        const shift: u5 = @intCast(@min(24, 1 - e4m3_exp));
+        const mant_with_implicit = (1 << 23) | f32_mant;
+        const shifted = mant_with_implicit >> shift;
+        const mant3: u8 = @truncate((shifted + (1 << 19)) >> 20);
+        return (sign << 7) | @as(u8, @min(mant3, 7));
+    }
+
+    if (e4m3_exp >= fp8_e4m3_max_biased_exp) {
+        return (sign << 7) | fp8_e4m3_max_finite;
+    }
+
+    const mant3: u8 = @truncate((f32_mant + (1 << 19)) >> 20);
+    if (mant3 >= 8) {
+        const new_exp: u8 = @intCast(e4m3_exp + 1);
+        if (new_exp >= fp8_e4m3_max_biased_exp) return (sign << 7) | fp8_e4m3_max_finite;
+        return (sign << 7) | (new_exp << 3);
+    }
+    return (sign << 7) | (@as(u8, @intCast(e4m3_exp)) << 3) | mant3;
+}
+
+fn f32ToE2M1(val: f32) u8 {
+    const sign: u8 = if (val < 0) 8 else 0;
+    const abs_v = @abs(val);
+    const nibble: u8 = if (abs_v < 0.25) 0 else if (abs_v < 0.75) 1 else if (abs_v < 1.25) 2 else if (abs_v < 1.75) 3 else if (abs_v < 2.5) 4 else if (abs_v < 3.5) 5 else if (abs_v < 5.0) 6 else 7;
+    return sign | nibble;
+}
+
+test "kvSliceBytes" {
+    try std.testing.expectEqual(@as(usize, 128), kvSliceBytes(.f32, 32));
+    try std.testing.expectEqual(@as(usize, 64), kvSliceBytes(.f16, 32));
+    try std.testing.expectEqual(@as(usize, 34), kvSliceBytes(.q8_0, 32));
+    try std.testing.expectEqual(@as(usize, 68), kvSliceBytes(.q8_0, 64));
+    try std.testing.expectEqual(@as(usize, 36), kvSliceBytes(.int8, 32));
+    try std.testing.expectEqual(@as(usize, 32), kvSliceBytes(.fp8_e4m3, 32));
+    try std.testing.expectEqual(@as(usize, 18), kvSliceBytes(.nvfp4, 32));
+    try std.testing.expectEqual(@as(usize, 9), kvSliceBytes(.nvfp4, 16));
+}
+
+test "f16 roundtrip" {
+    const src = [_]f32{ 1.0, -0.5, 3.14, 0.0, -7.25, 100.0, 0.001, -0.001 };
+    var buf: [16]u8 = undefined;
+    kvStore(&buf, &src, 8, .f16);
+
+    for (0..8) |i| {
+        const expected: f32 = @floatCast(@as(f16, @floatCast(src[i])));
+        var dot_q = [1]f32{0};
+        var dot_v = [1]f32{1.0};
+        const dot_result = kvDot(&dot_v, buf[i * 2 ..].ptr, 1, .f16);
+        try std.testing.expectApproxEqAbs(expected, dot_result, 1e-6);
+        kvMulAccum(&dot_q, 1.0, buf[i * 2 ..].ptr, 1, .f16);
+        try std.testing.expectApproxEqAbs(expected, dot_q[0], 1e-6);
+    }
+
+    var q_vec = [_]f32{ 1.0, 2.0, -1.0, 0.5, 0.0, 1.0, -0.5, 3.0 };
+    const dot8 = kvDot(&q_vec, &buf, 8, .f16);
+    var expected_dot: f32 = 0;
+    for (0..8) |i| {
+        const f16_val: f32 = @floatCast(@as(f16, @floatCast(src[i])));
+        expected_dot += q_vec[i] * f16_val;
+    }
+    try std.testing.expectApproxEqAbs(expected_dot, dot8, 0.01);
+
+    var acc = [_]f32{0} ** 8;
+    kvMulAccum(&acc, 2.5, &buf, 8, .f16);
+    for (0..8) |i| {
+        const f16_val: f32 = @floatCast(@as(f16, @floatCast(src[i])));
+        try std.testing.expectApproxEqAbs(2.5 * f16_val, acc[i], 0.01);
+    }
+}
+
+test "q8_0 roundtrip accuracy" {
+    const src = [_]f32{ 0.5, -0.3, 1.0, -1.0, 0.0, 0.7, -0.8, 0.1 };
+    var buf: [q8_0_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 8, .q8_0);
+
+    for (0..8) |i| {
+        var q_unit = [_]f32{0} ** 8;
+        q_unit[i] = 1.0;
+        const dot = kvDot(&q_unit, &buf, 8, .q8_0);
+        try std.testing.expectApproxEqAbs(src[i], dot, 0.02);
+    }
+
+    var q_ones = [_]f32{1.0} ** 8;
+    const dot_sum = kvDot(&q_ones, &buf, 8, .q8_0);
+    var expected_sum: f32 = 0;
+    for (src) |v| expected_sum += v;
+    try std.testing.expectApproxEqAbs(expected_sum, dot_sum, 0.1);
+}
+
+test "int8 roundtrip accuracy" {
+    const src = [_]f32{ 0.5, -0.3, 1.0, -1.0, 0.0, 0.7, -0.8, 0.1 };
+    var buf: [int8_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 8, .int8);
+
+    for (0..8) |i| {
+        var q_unit = [_]f32{0} ** 8;
+        q_unit[i] = 1.0;
+        const dot = kvDot(&q_unit, &buf, 8, .int8);
+        try std.testing.expectApproxEqAbs(src[i], dot, 0.02);
+    }
+
+    var q_ones = [_]f32{1.0} ** 8;
+    const dot_sum = kvDot(&q_ones, &buf, 8, .int8);
+    var expected: f32 = 0;
+    for (src) |v| expected += v;
+    try std.testing.expectApproxEqAbs(expected, dot_sum, 0.1);
+}
+
+test "fp8_e4m3 roundtrip" {
+    const src = [_]f32{ 1.0, -1.0, 0.5, 2.0, 0.0, -0.5, 4.0, -4.0 };
+    var buf: [8]u8 = undefined;
+    kvStore(&buf, &src, 8, .fp8_e4m3);
+
+    var q_unit = [_]f32{0} ** 8;
+    q_unit[0] = 1.0;
+    const dot = kvDot(&q_unit, &buf, 8, .fp8_e4m3);
+    try std.testing.expectApproxEqAbs(src[0], dot, 0.01);
+
+    var acc = [_]f32{0} ** 8;
+    kvMulAccum(&acc, 1.0, &buf, 8, .fp8_e4m3);
+    for (0..8) |i| {
+        try std.testing.expectApproxEqAbs(src[i], acc[i], 0.01);
+    }
+}
+
+test "nvfp4 roundtrip" {
+    const src = [_]f32{ 0.8, -1.3, 0.7, 2.5, 0.0, -0.2, 3.5, -4.5 };
+    var buf: [nvfp4_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 8, .nvfp4);
+
+    var accum: [8]f32 = undefined;
+    for (0..8) |i| {
+        var unit = [_]f32{0} ** 8;
+        unit[i] = 1.0;
+        accum[i] = kvDot(&unit, &buf, 8, .nvfp4);
+    }
+    for (0..8) |i| {
+        try std.testing.expectApproxEqAbs(src[i], accum[i], 0.6);
+    }
+
+    var q_ones = [_]f32{1.0} ** 8;
+    const dot = kvDot(&q_ones, &buf, 8, .nvfp4);
+    var expected: f32 = 0;
+    for (accum) |v| expected += v;
+    try std.testing.expectApproxEqAbs(expected, dot, 0.05);
+}
+
+test "kvByteOffset consistency" {
+    try std.testing.expectEqual(kvSliceBytes(.f32, 10), kvByteOffset(.f32, 10));
+    try std.testing.expectEqual(kvSliceBytes(.f16, 10), kvByteOffset(.f16, 10));
+    try std.testing.expectEqual(kvSliceBytes(.fp8_e4m3, 10), kvByteOffset(.fp8_e4m3, 10));
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.q8_0, 0));
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.q8_0, 31));
+    try std.testing.expectEqual(@as(usize, 34), kvByteOffset(.q8_0, 32));
+}
+
+test "kvByteOffset mid-block elements" {
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.q8_0, 10));
+    try std.testing.expectEqual(@as(usize, 34), kvByteOffset(.q8_0, 50));
+    try std.testing.expectEqual(@as(usize, 68), kvByteOffset(.q8_0, 90));
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.nvfp4, 7));
+    try std.testing.expectEqual(@as(usize, 9), kvByteOffset(.nvfp4, 20));
+}
+
+test "kvByteOffset block boundaries" {
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.q8_0, 31));
+    try std.testing.expectEqual(@as(usize, 34), kvByteOffset(.q8_0, 32));
+    try std.testing.expectEqual(@as(usize, 34), kvByteOffset(.q8_0, 63));
+    try std.testing.expectEqual(@as(usize, 68), kvByteOffset(.q8_0, 64));
+
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.nvfp4, 0));
+    try std.testing.expectEqual(@as(usize, 0), kvByteOffset(.nvfp4, 15));
+    try std.testing.expectEqual(@as(usize, 9), kvByteOffset(.nvfp4, 16));
+    try std.testing.expectEqual(@as(usize, 9), kvByteOffset(.nvfp4, 31));
+    try std.testing.expectEqual(@as(usize, 18), kvByteOffset(.nvfp4, 32));
+}
+
+test "fromString" {
+    try std.testing.expectEqual(KvQuantType.f32, KvQuantType.fromString("f32").?);
+    try std.testing.expectEqual(KvQuantType.f16, KvQuantType.fromString("F16").?);
+    try std.testing.expectEqual(KvQuantType.q8_0, KvQuantType.fromString("q8_0").?);
+    try std.testing.expectEqual(KvQuantType.q8_0, KvQuantType.fromString("Q8").?);
+    try std.testing.expectEqual(KvQuantType.int8, KvQuantType.fromString("int8").?);
+    try std.testing.expectEqual(KvQuantType.fp8_e4m3, KvQuantType.fromString("fp8").?);
+    try std.testing.expectEqual(KvQuantType.nvfp4, KvQuantType.fromString("nvfp4").?);
+    try std.testing.expectEqual(KvQuantType.nvfp4, KvQuantType.fromString("fp4").?);
+    try std.testing.expect(KvQuantType.fromString("invalid") == null);
+}
+
+test "f32ToFp8E4M3 basic values" {
+    try std.testing.expectEqual(@as(u8, 0x38), f32ToFp8E4M3(1.0));
+    try std.testing.expectEqual(@as(u8, 0x00), f32ToFp8E4M3(0.0));
+    try std.testing.expectEqual(@as(u8, 0xB8), f32ToFp8E4M3(-1.0));
+    const rt = quant.fp8e4m3ToF32(f32ToFp8E4M3(3.5));
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), rt, 1e-4);
+    try std.testing.expectEqual(@as(u8, 0x7E), f32ToFp8E4M3(500.0));
+    try std.testing.expectEqual(@as(u8, 0xFE), f32ToFp8E4M3(-500.0));
+}
+
+test "f32ToFp8E4M3 denormal and boundary values" {
+    const small = f32ToFp8E4M3(0.01);
+    const rt_small = quant.fp8e4m3ToF32(small);
+    try std.testing.expect(rt_small > 0.0);
+    try std.testing.expect(rt_small < 0.02);
+
+    const tiny = f32ToFp8E4M3(1e-4);
+    const rt_tiny = quant.fp8e4m3ToF32(tiny);
+    try std.testing.expect(rt_tiny >= 0.0);
+    try std.testing.expect(rt_tiny < 0.01);
+
+    const neg_small = f32ToFp8E4M3(-0.01);
+    const rt_neg = quant.fp8e4m3ToF32(neg_small);
+    try std.testing.expect(rt_neg < 0.0);
+    try std.testing.expect(rt_neg > -0.02);
+
+    const nan_result = f32ToFp8E4M3(std.math.nan(f32));
+    try std.testing.expectEqual(@as(u8, 0x7E), nan_result);
+
+    const inf_result = f32ToFp8E4M3(std.math.inf(f32));
+    try std.testing.expectEqual(@as(u8, 0x7E), inf_result);
+}
+
+test "f32ToE2M1 basic values" {
+    try std.testing.expectEqual(@as(u8, 0), f32ToE2M1(0.0));
+    try std.testing.expectEqual(@as(u8, 2), f32ToE2M1(1.0));
+    try std.testing.expectEqual(@as(u8, 10), f32ToE2M1(-1.0));
+    try std.testing.expectEqual(@as(u8, 7), f32ToE2M1(6.0));
+    try std.testing.expectEqual(@as(u8, 7), f32ToE2M1(10.0));
+}
+
+test "wht32 self-inverse" {
+    var buf: [32]f32 = undefined;
+    const original: [32]f32 = blk: {
+        var arr: [32]f32 = undefined;
+        for (0..32) |i| {
+            arr[i] = @as(f32, @floatFromInt(i)) * 0.1 - 1.5;
+        }
+        break :blk arr;
+    };
+    buf = original;
+
+    wht32(&buf);
+    wht32(&buf);
+    const turbo_block_f32: f32 = @floatFromInt(turbo_block_size);
+    for (0..turbo_block_size) |i| buf[i] /= turbo_block_f32;
+
+    for (0..32) |i| {
+        try std.testing.expectApproxEqAbs(original[i], buf[i], 1e-5);
+    }
+}
+
+test "turbo4 roundtrip accuracy" {
+    var src: [32]f32 = undefined;
+    for (0..32) |i| {
+        src[i] = @sin(@as(f32, @floatFromInt(i)) * 0.5) * 2.0;
+    }
+
+    var buf: [turbo4_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 32, .turbo4);
+
+    var q_ones = [_]f32{1.0} ** 32;
+    const dot_sum = kvDot(&q_ones, &buf, 32, .turbo4);
+    try std.testing.expect(std.math.isFinite(dot_sum));
+    var src_sum: f32 = 0;
+    for (src) |v| src_sum += v;
+    try std.testing.expectApproxEqAbs(src_sum, dot_sum, 4.0);
+
+    var acc = [_]f32{0} ** 32;
+    kvMulAccum(&acc, 1.0, &buf, 32, .turbo4);
+    var mse: f32 = 0;
+    for (0..32) |i| {
+        const err = acc[i] - src[i];
+        mse += err * err;
+    }
+    mse /= @as(f32, @floatFromInt(turbo_block_size));
+    try std.testing.expect(mse < 0.5);
+}
+
+test "turbo3 roundtrip accuracy" {
+    var src: [32]f32 = undefined;
+    for (0..32) |i| {
+        src[i] = @sin(@as(f32, @floatFromInt(i)) * 0.5) * 2.0;
+    }
+
+    var buf: [turbo3_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 32, .turbo3);
+
+    var q_ones = [_]f32{1.0} ** 32;
+    const dot_sum = kvDot(&q_ones, &buf, 32, .turbo3);
+    try std.testing.expect(std.math.isFinite(dot_sum));
+    var src_sum: f32 = 0;
+    for (src) |v| src_sum += v;
+    try std.testing.expectApproxEqAbs(src_sum, dot_sum, 12.0);
+
+    var acc = [_]f32{0} ** 32;
+    kvMulAccum(&acc, 1.0, &buf, 32, .turbo3);
+    var mse: f32 = 0;
+    for (0..32) |i| {
+        const err = acc[i] - src[i];
+        mse += err * err;
+    }
+    mse /= @as(f32, @floatFromInt(turbo_block_size));
+    try std.testing.expect(mse < 5.0);
+}
+
+test "turbo2 roundtrip accuracy" {
+    var src: [32]f32 = undefined;
+    for (0..32) |i| {
+        src[i] = @sin(@as(f32, @floatFromInt(i)) * 0.5) * 2.0;
+    }
+
+    var buf: [turbo2_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 32, .turbo2);
+
+    var q_ones = [_]f32{1.0} ** 32;
+    const dot_sum = kvDot(&q_ones, &buf, 32, .turbo2);
+    try std.testing.expect(std.math.isFinite(dot_sum));
+    var src_sum: f32 = 0;
+    for (src) |v| src_sum += v;
+    try std.testing.expectApproxEqAbs(src_sum, dot_sum, 20.0);
+
+    var acc = [_]f32{0} ** 32;
+    kvMulAccum(&acc, 1.0, &buf, 32, .turbo2);
+    var mse: f32 = 0;
+    for (0..32) |i| {
+        const err = acc[i] - src[i];
+        mse += err * err;
+    }
+    mse /= @as(f32, @floatFromInt(turbo_block_size));
+    try std.testing.expect(mse < 15.0);
+}
+
+test "turboDot matches naive dequant-then-dot" {
+    var src: [32]f32 = undefined;
+    for (0..32) |i| {
+        src[i] = @cos(@as(f32, @floatFromInt(i)) * 0.3) * 1.5;
+    }
+
+    var q_vec: [32]f32 = undefined;
+    for (0..32) |i| {
+        q_vec[i] = @sin(@as(f32, @floatFromInt(i)) * 0.7) * 0.8;
+    }
+
+    var buf: [turbo4_block_bytes]u8 = undefined;
+    kvStore(&buf, &src, 32, .turbo4);
+
+    const dot_opt = kvDot(&q_vec, &buf, 32, .turbo4);
+
+    var dequant = [_]f32{0} ** 32;
+    kvMulAccum(&dequant, 1.0, &buf, 32, .turbo4);
+    var dot_naive: f32 = 0;
+    for (0..32) |i| dot_naive += q_vec[i] * dequant[i];
+
+    try std.testing.expectApproxEqAbs(dot_naive, dot_opt, 1e-4);
+}
+
+test "turbo kvSliceBytes" {
+    try std.testing.expectEqual(@as(usize, 10), kvSliceBytes(.turbo2, 32));
+    try std.testing.expectEqual(@as(usize, 20), kvSliceBytes(.turbo2, 64));
+    try std.testing.expectEqual(@as(usize, 10), kvSliceBytes(.turbo2, 1));
+    try std.testing.expectEqual(@as(usize, 14), kvSliceBytes(.turbo3, 32));
+    try std.testing.expectEqual(@as(usize, 28), kvSliceBytes(.turbo3, 64));
+    try std.testing.expectEqual(@as(usize, 18), kvSliceBytes(.turbo4, 32));
+    try std.testing.expectEqual(@as(usize, 36), kvSliceBytes(.turbo4, 64));
+}
+
+test "turbo fromString" {
+    try std.testing.expectEqual(KvQuantType.turbo2, KvQuantType.fromString("turbo2").?);
+    try std.testing.expectEqual(KvQuantType.turbo2, KvQuantType.fromString("tq2").?);
+    try std.testing.expectEqual(KvQuantType.turbo2, KvQuantType.fromString("TQ2").?);
+    try std.testing.expectEqual(KvQuantType.turbo3, KvQuantType.fromString("turbo3").?);
+    try std.testing.expectEqual(KvQuantType.turbo3, KvQuantType.fromString("TQ3").?);
+    try std.testing.expectEqual(KvQuantType.turbo4, KvQuantType.fromString("turbo4").?);
+    try std.testing.expectEqual(KvQuantType.turbo4, KvQuantType.fromString("TURBO4").?);
+}
+
+test "turbo zero vector" {
+    const src = [_]f32{0} ** 32;
+
+    inline for ([_]KvQuantType{ .turbo2, .turbo3, .turbo4 }) |kv_type| {
+        const bb = kvSliceBytes(kv_type, 32);
+        var buf: [18]u8 = undefined;
+        kvStore(&buf, &src, 32, kv_type);
+
+        var q_vec: [32]f32 = undefined;
+        for (0..32) |i| q_vec[i] = @as(f32, @floatFromInt(i)) + 1.0;
+        const dot = kvDot(&q_vec, &buf, 32, kv_type);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), dot, 1e-6);
+
+        var acc = [_]f32{1.0} ** 32;
+        kvMulAccum(&acc, 2.5, buf[0..bb].ptr, 32, kv_type);
+        for (0..32) |i| {
+            try std.testing.expectApproxEqAbs(@as(f32, 1.0), acc[i], 1e-6);
+        }
+    }
+}
+
+test "pack/unpack indices roundtrip" {
+    var indices: [32]u8 = undefined;
+
+    for (0..32) |i| indices[i] = @intCast(i % 4);
+    var buf2: [8]u8 = undefined;
+    packIndices(2, &buf2, &indices);
+    var out2: [32]u8 = undefined;
+    unpackIndices(2, &buf2, &out2);
+    for (0..32) |i| try std.testing.expectEqual(indices[i], out2[i]);
+
+    for (0..32) |i| indices[i] = @intCast(i % 8);
+    var buf3: [12]u8 = undefined;
+    packIndices(3, &buf3, &indices);
+    var out3: [32]u8 = undefined;
+    unpackIndices(3, &buf3, &out3);
+    for (0..32) |i| try std.testing.expectEqual(indices[i], out3[i]);
+
+    for (0..32) |i| indices[i] = @intCast(i % 16);
+    var buf4: [16]u8 = undefined;
+    packIndices(4, &buf4, &indices);
+    var out4: [32]u8 = undefined;
+    unpackIndices(4, &buf4, &out4);
+    for (0..32) |i| try std.testing.expectEqual(indices[i], out4[i]);
+}
+
+test "pack/unpack indices all-max values" {
+    var indices: [32]u8 = undefined;
+
+    for (&indices) |*v| v.* = 3;
+    var buf2: [8]u8 = undefined;
+    packIndices(2, &buf2, &indices);
+    var out2: [32]u8 = undefined;
+    unpackIndices(2, &buf2, &out2);
+    for (0..32) |i| try std.testing.expectEqual(@as(u8, 3), out2[i]);
+
+    for (&indices) |*v| v.* = 7;
+    var buf3: [12]u8 = undefined;
+    packIndices(3, &buf3, &indices);
+    var out3: [32]u8 = undefined;
+    unpackIndices(3, &buf3, &out3);
+    for (0..32) |i| try std.testing.expectEqual(@as(u8, 7), out3[i]);
+
+    for (&indices) |*v| v.* = 15;
+    var buf4: [16]u8 = undefined;
+    packIndices(4, &buf4, &indices);
+    var out4: [32]u8 = undefined;
+    unpackIndices(4, &buf4, &out4);
+    for (0..32) |i| try std.testing.expectEqual(@as(u8, 15), out4[i]);
+}

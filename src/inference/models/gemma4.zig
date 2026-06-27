@@ -1,0 +1,2159 @@
+// Copyright (C) 2026  Amanni
+//
+// hello@amanni.dev
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+const std = @import("std");
+const math = std.math;
+const backend_mod = @import("../backend/backend.zig");
+const format_mod = @import("../format/format.zig");
+const model_mod = @import("model.zig");
+const math_ops = @import("../ops/math.zig");
+const attn_ops = @import("../ops/attention.zig");
+const mlx_ops = @import("../ops/mlx.zig");
+const quant = @import("../ops/quant.zig");
+const perf = @import("../perf.zig");
+const kv_quant = @import("../ops/kv_quant.zig");
+const kv_evict = @import("../ops/kv_evict.zig");
+const kvcache = @import("../kvcache/manager.zig");
+const block_alloc_mod = @import("../kvcache/block_allocator.zig");
+const BlockAllocator = block_alloc_mod.BlockAllocator;
+const TieredBlockAllocator = block_alloc_mod.TieredBlockAllocator;
+const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const Backend = backend_mod.Backend;
+const Format = format_mod.Format;
+const TensorInfo = format_mod.TensorInfo;
+const Model = model_mod.Model;
+const Allocator = std.mem.Allocator;
+const PagedKvCache = kvcache.PagedKvCache;
+const SeqBlockTable = kvcache.SeqBlockTable;
+
+const max_layers: usize = 64;
+const max_active_experts: usize = 16;
+const max_norm_entries: usize = 512;
+const mlx_companion_cache_size: usize = 512;
+const default_chunk_size: u32 = 512;
+const default_n_layers: u32 = 30;
+const default_n_embd: u32 = 2816;
+const default_vocab_size: u32 = 262144;
+const default_rms_eps: f32 = 1e-6;
+const default_final_logit_softcap: f32 = 30.0;
+const default_max_seq_len: usize = 4096;
+const default_mlx_bits = model_mod.default_mlx_bits;
+
+const default_sl_n_head: u32 = 16;
+const default_sl_n_kv_head: u32 = 8;
+const default_sl_head_dim: u32 = 256;
+const default_sl_rope_theta: f32 = 10_000.0;
+const default_sliding_window: u32 = 1024;
+
+const default_gl_head_dim: u32 = 512;
+const default_gl_rope_theta: f32 = 1_000_000.0;
+const default_gl_partial_rotary: f32 = 0.25;
+const default_global_layer_interval: u32 = 6;
+
+const default_n_experts: u32 = 128;
+const default_top_k_experts: u32 = 8;
+const default_moe_intermediate: u32 = 704;
+
+const gpu_sdpa_max_head_dim: usize = 256;
+
+const attn_scale: f32 = 1.0;
+
+const default_dense_ff_dim: u32 = 2816;
+
+const default_ple_dim: u32 = 0;
+const ple_combination_scale: f32 = 1.0 / @sqrt(2.0);
+
+const NormCacheEntry = model_mod.NormCacheEntry;
+
+const MlxCompanion = struct { scales: [*]const u8, biases: [*]const u8 };
+
+pub const Gemma4Model = struct {
+    n_layers: u32,
+    n_embd: u32,
+    vocab_size: u32,
+    rms_eps: f32,
+    final_logit_softcap: f32,
+    embd_scale: f32,
+
+    sl_n_head: u32,
+    sl_n_kv_head: u32,
+    sl_head_dim: u32,
+    sl_rope_theta: f32,
+    sl_rope_dim: u32,
+    sliding_window: u32,
+
+    gl_n_head: u32,
+    gl_n_kv_head: u32,
+    gl_head_dim: u32,
+    gl_rope_theta: f32,
+    gl_rope_dim: u32,
+    gl_partial_rotary: f32,
+
+    n_experts: u32,
+    top_k_experts: u32,
+    moe_intermediate: u32,
+
+    dense_ff_dim: u32,
+    per_layer_ff_dim: [max_layers]u32 = [_]u32{0} ** max_layers,
+
+    global_layer_interval: u32,
+    layer_is_global: [max_layers]bool = [_]bool{false} ** max_layers,
+    per_layer_n_kv_head: [max_layers]u32 = [_]u32{0} ** max_layers,
+
+    n_kv_shared_layers: u32 = 0,
+    kv_source: [max_layers]u32 = [_]u32{0} ** max_layers,
+
+    ple_dim: u32 = 0,
+    ple_embd_scale: f32 = 0.0,
+    ple_proj_scale: f32 = 0.0,
+    inv_sqrt_embd: f32 = 0.0,
+
+    fmt: Format,
+    be: Backend,
+    allocator: Allocator,
+
+    norm_add_one: bool,
+    mlx_bits: u32 = 4,
+    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
+    norm_cache_len: usize = 0,
+    mlx_cc_keys: [mlx_companion_cache_size]usize = [_]usize{0} ** mlx_companion_cache_size,
+    mlx_cc_vals: [mlx_companion_cache_size]MlxCompanion = undefined,
+
+    hidden: []f32 = &.{},
+    hidden2: []f32 = &.{},
+    q_buf: []f32 = &.{},
+    k_buf: []f32 = &.{},
+    v_buf: []f32 = &.{},
+    attn_out: []f32 = &.{},
+    ff_buf: []f32 = &.{},
+    ff_buf2: []f32 = &.{},
+    dense_gate: []f32 = &.{},
+    dense_up: []f32 = &.{},
+    dense_out: []f32 = &.{},
+    router_input: []f32 = &.{},
+    router_buf: []f32 = &.{},
+    logits_buf: []f32 = &.{},
+    scores: []f32 = &.{},
+    ple_buf: []f32 = &.{},
+    ple_gate_buf: []f32 = &.{},
+    ple_combined: []f32 = &.{},
+    image_hidden: []f32 = &.{},
+
+    pf_hidden: []f32 = &.{},
+    pf_hidden2: []f32 = &.{},
+    pf_q: []f32 = &.{},
+    pf_k: []f32 = &.{},
+    pf_v: []f32 = &.{},
+    pf_attn_out: []f32 = &.{},
+    pf_ff_gate: []f32 = &.{},
+    pf_ff_up: []f32 = &.{},
+    pf_positions: []u32 = &.{},
+    chunk_size: u32 = default_chunk_size,
+
+    layer_keys: [][]f32 = &.{},
+    layer_values: [][]f32 = &.{},
+    layer_kvd: [max_layers]usize = [_]usize{0} ** max_layers,
+
+    paged_cache: PagedKvCache = undefined,
+    seq_table: SeqBlockTable = undefined,
+    block_allocator: BlockAllocator = undefined,
+    tiered_cache: ?*TieredKvCache = null,
+    tiered_block_allocator: ?TieredBlockAllocator = null,
+    kv_type_k: kv_quant.KvQuantType = .f32,
+    kv_type_v: kv_quant.KvQuantType = .f32,
+    kv_boundary_v: u32 = 0,
+    kv_eviction_budget: u32 = 0,
+    eviction_count: u32 = 0,
+    last_eviction_token: u32 = 0,
+    tri_calibrations: ?[]const kv_evict.TriCalibration = null,
+    eviction_scores: []f32 = &.{},
+    eviction_keep: []bool = &.{},
+    tri_scratch: []f32 = &.{},
+    kv_seq_len: usize = 0,
+    layer_skip_start: u32 = 0,
+    layer_skip_end: u32 = 0,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    max_seq_len: usize = 4096,
+    perf: perf.PerfCounters = .{},
+    megakernel_enabled: bool = false,
+
+    image_embeddings: ?[]const f32 = null,
+    n_visual_tokens: u32 = 0,
+    image_pad_token_id: u32 = 0,
+    visual_token_idx: u32 = 0,
+    non_causal_attn: bool = false,
+    image_batch_end: usize = 0,
+
+    eos_token_id: u32 = 1,
+    n_head: u32 = default_sl_n_head,
+    n_head_kv: u32 = default_sl_n_kv_head,
+
+    pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Gemma4Model {
+        const arch = f.getMetaStr("general.architecture") orelse "gemma4";
+
+        const n_layers = f.getArchU32(arch, "block_count") orelse
+            f.getMetaU32("num_hidden_layers") orelse default_n_layers;
+        const n_embd = f.getArchU32(arch, "embedding_length") orelse
+            f.getMetaU32("hidden_size") orelse default_n_embd;
+        const vocab_size: u32 = if (f.getVocab()) |v| @intCast(v.len) else f.getArchU32(arch, "vocab_size") orelse default_vocab_size;
+
+        const sl_n_head = f.getArchU32(arch, "attention.head_count") orelse
+            f.getMetaU32("num_attention_heads") orelse default_sl_n_head;
+        const sl_n_kv_head = f.getArchU32(arch, "attention.head_count_kv") orelse
+            f.getMetaU32("num_key_value_heads") orelse default_sl_n_kv_head;
+        var sl_head_dim = f.getArchU32(arch, "attention.key_length_swa") orelse
+            f.getArchU32(arch, "attention.key_length") orelse
+            f.getMetaU32("head_dim") orelse default_sl_head_dim;
+        const sl_rope_theta = f.getArchF32(arch, "rope.freq_base_swa") orelse
+            f.getArchF32(arch, "rope.freq_base") orelse
+            f.getMetaF32("rope_theta") orelse default_sl_rope_theta;
+        const sliding_window = f.getArchU32(arch, "attention.sliding_window") orelse
+            f.getMetaU32("sliding_window") orelse default_sliding_window;
+        const sl_rope_dim = f.getArchU32(arch, "rope.dimension_count_swa") orelse
+            f.getArchU32(arch, "rope.dimension_count") orelse sl_head_dim;
+
+        const gl_n_head = f.getArchU32(arch, "attention.head_count_global") orelse
+            f.getMetaU32("global_num_attention_heads") orelse sl_n_head;
+        const gl_n_kv_head = f.getArchU32(arch, "attention.head_count_kv_global") orelse
+            f.getMetaU32("global_num_key_value_heads") orelse sl_n_kv_head;
+        var gl_head_dim = f.getArchU32(arch, "attention.key_length") orelse
+            f.getArchU32(arch, "attention.key_length_global") orelse
+            f.getMetaU32("global_head_dim") orelse default_gl_head_dim;
+        const gl_rope_theta = f.getArchF32(arch, "rope.freq_base") orelse
+            f.getArchF32(arch, "rope.freq_base_global") orelse
+            f.getMetaF32("global_rope_theta") orelse default_gl_rope_theta;
+        const gl_partial_rotary = f.getArchF32(arch, "rope.partial_rotary_factor") orelse
+            f.getMetaF32("partial_rotary_factor") orelse default_gl_partial_rotary;
+        const gl_rope_dim = f.getArchU32(arch, "rope.dimension_count") orelse gl_head_dim;
+
+        const has_expert_tensors = f.layerTensor(0, "ffn_gate_inp.weight") != null;
+        const n_experts = f.getArchU32(arch, "expert_count") orelse
+            f.getMetaU32("num_local_experts") orelse
+            if (has_expert_tensors) default_n_experts else 0;
+        const top_k_experts = if (n_experts == 0) @as(u32, 0) else f.getArchU32(arch, "expert_used_count") orelse
+            f.getMetaU32("num_experts_per_tok") orelse default_top_k_experts;
+        const moe_intermediate = if (n_experts == 0) @as(u32, 0) else f.getArchU32(arch, "expert_feed_forward_length") orelse
+            f.getMetaU32("expert_intermediate_size") orelse default_moe_intermediate;
+
+        var per_layer_ff_dim: [max_layers]u32 = [_]u32{0} ** max_layers;
+        var dense_ff_dim: u32 = 0;
+        {
+            const nli: usize = n_layers;
+            var ff_key_buf: [format_mod.arch_key_buf_size]u8 = undefined;
+            const ff_key = std.fmt.bufPrint(&ff_key_buf, "{s}.feed_forward_length", .{arch}) catch "";
+            const ff_arr = f.getMetaU32Array(ff_key);
+            if (ff_arr) |arr| {
+                for (0..@min(nli, arr.len)) |i| {
+                    per_layer_ff_dim[i] = arr[i];
+                    if (arr[i] > dense_ff_dim) dense_ff_dim = arr[i];
+                }
+                if (arr.len < nli and arr.len > 0) {
+                    const fill_val = arr[arr.len - 1];
+                    for (arr.len..nli) |i| per_layer_ff_dim[i] = fill_val;
+                    if (fill_val > dense_ff_dim) dense_ff_dim = fill_val;
+                }
+            } else {
+                dense_ff_dim = f.getArchU32(arch, "feed_forward_length") orelse blk: {
+                    if (f.layerTensor(0, "ffn_gate.weight")) |t| {
+                        if (t.n_dims >= 2) break :blk @as(u32, @intCast(t.dims[1]));
+                    }
+                    break :blk default_dense_ff_dim;
+                };
+                for (0..nli) |i| per_layer_ff_dim[i] = dense_ff_dim;
+            }
+        }
+
+        const global_layer_interval = f.getArchU32(arch, "attention.global_layer_interval") orelse
+            f.getMetaU32("global_layer_interval") orelse default_global_layer_interval;
+
+        const n_kv_shared_layers = f.getArchU32(arch, "attention.shared_kv_layers") orelse
+            f.getArchU32(arch, "attention.kv_shared_layer_count") orelse
+            f.getMetaU32("num_kv_shared_layers") orelse 0;
+
+        const ple_dim = f.getArchU32(arch, "embedding_length_per_layer_input") orelse
+            f.getMetaU32("hidden_size_per_layer_input") orelse default_ple_dim;
+
+        const final_logit_softcap = f.getArchF32(arch, "final_logit_softcapping") orelse
+            f.getMetaF32("final_logit_softcapping") orelse default_final_logit_softcap;
+
+        const rms_eps = f.getArchF32(arch, "attention.layer_norm_rms_epsilon") orelse
+            f.getMetaF32("rms_norm_eps") orelse default_rms_eps;
+
+        const eos_token_id = f.getMetaU32("tokenizer.ggml.eos_token_id") orelse 1;
+
+        var max_sl: usize = default_max_seq_len;
+        if (f.getArchU32(arch, "context_length")) |cl| max_sl = cl;
+        if (f.getMetaU32("max_position_embeddings")) |cl| max_sl = cl;
+        if (ctx_size > 0) max_sl = ctx_size;
+
+        const nl: usize = n_layers;
+
+        var layer_is_global: [max_layers]bool = [_]bool{false} ** max_layers;
+        {
+            var key_buf: [format_mod.arch_key_buf_size]u8 = undefined;
+            const sw_key = std.fmt.bufPrint(&key_buf, "{s}.attention.sliding_window_pattern", .{arch}) catch "";
+            const sw_pattern_arr = f.getMetaU32Array(sw_key);
+            if (sw_pattern_arr) |arr| {
+                if (arr.len >= nl) {
+                    for (0..nl) |i| layer_is_global[i] = (arr[i] == 0);
+                }
+            }
+            const pattern_set = sw_pattern_arr != null and sw_pattern_arr.?.len >= nl;
+            if (!pattern_set and sl_head_dim != gl_head_dim) {
+                const gl_qd = @as(u64, gl_n_head) * gl_head_dim;
+                var any_global = false;
+                for (0..nl) |i| {
+                    if (f.layerTensor(@intCast(i), "attn_q.weight")) |qt| {
+                        if (qt.n_dims >= 2 and qt.dims[0] == gl_qd) {
+                            layer_is_global[i] = true;
+                            any_global = true;
+                        }
+                    }
+                }
+                if (!any_global) {
+                    gl_head_dim = sl_head_dim;
+                    for (0..nl) |i| layer_is_global[i] = true;
+                    std.log.info("gemma4: no global layers found, setting gl_head_dim={d} (all global)", .{gl_head_dim});
+                }
+            } else if (!pattern_set and sl_head_dim == gl_head_dim) {
+                for (0..nl) |i| layer_is_global[i] = true;
+            } else if (!pattern_set and global_layer_interval > 0) {
+                for (0..nl) |i| {
+                    layer_is_global[i] = ((i + 1) % global_layer_interval == 0);
+                }
+            }
+        }
+
+        if (f.layerTensor(0, "attn_q.weight")) |qt| {
+            if (qt.n_dims >= 2 and sl_n_head > 0) {
+                const tensor_hd: u32 = @intCast(qt.dims[0] / sl_n_head);
+                if (tensor_hd > 0) {
+                    if (layer_is_global[0]) {
+                        if (tensor_hd != gl_head_dim) {
+                            std.log.info("gemma4: overriding gl_head_dim {d} -> {d} from attn_q[0]", .{ gl_head_dim, tensor_hd });
+                            gl_head_dim = tensor_hd;
+                        }
+                    } else {
+                        if (tensor_hd != sl_head_dim) {
+                            std.log.info("gemma4: overriding sl_head_dim {d} -> {d} from attn_q[0]", .{ sl_head_dim, tensor_hd });
+                            sl_head_dim = tensor_hd;
+                        }
+                    }
+                }
+            }
+        }
+
+        var per_layer_n_kv_head: [max_layers]u32 = [_]u32{0} ** max_layers;
+        {
+            var key_buf: [format_mod.arch_key_buf_size]u8 = undefined;
+            const kv_key = std.fmt.bufPrint(&key_buf, "{s}.attention.head_count_kv", .{arch}) catch "";
+            const kv_arr = f.getMetaU32Array(kv_key);
+            if (kv_arr) |arr| {
+                for (0..@min(nl, arr.len)) |i| {
+                    per_layer_n_kv_head[i] = arr[i];
+                }
+                if (arr.len < nl and arr.len > 0) {
+                    const fill_val = arr[arr.len - 1];
+                    for (arr.len..nl) |i| per_layer_n_kv_head[i] = fill_val;
+                }
+            } else {
+                for (0..nl) |i| {
+                    per_layer_n_kv_head[i] = if (layer_is_global[i]) gl_n_kv_head else sl_n_kv_head;
+                }
+            }
+        }
+
+        var kv_source: [max_layers]u32 = undefined;
+        for (0..nl) |i| kv_source[i] = @intCast(i);
+        if (n_kv_shared_layers > 0 and nl > n_kv_shared_layers) {
+            const first_shared = nl - n_kv_shared_layers;
+            for (first_shared..nl) |i| {
+                const is_gl = layer_is_global[i];
+                var src: usize = i;
+                var j: usize = i;
+                while (j > 0) {
+                    j -= 1;
+                    if (j < first_shared and layer_is_global[j] == is_gl) {
+                        src = j;
+                        break;
+                    }
+                }
+                kv_source[i] = @intCast(src);
+            }
+        }
+
+        const sl_qkv_dim: usize = @as(usize, sl_n_head) * sl_head_dim;
+        const sl_kv_dim: usize = @as(usize, sl_n_kv_head) * sl_head_dim;
+        const gl_qkv_dim: usize = @as(usize, gl_n_head) * gl_head_dim;
+        const gl_kv_dim: usize = @as(usize, gl_n_kv_head) * gl_head_dim;
+        const total_ple_dim: usize = nl * ple_dim;
+        const max_qkv_dim = @max(@max(sl_qkv_dim, gl_qkv_dim), total_ple_dim);
+        const max_kv_dim = @max(sl_kv_dim, gl_kv_dim);
+
+        const kv_dim_for_cache = max_kv_dim;
+
+        var self = Gemma4Model{
+            .n_layers = n_layers,
+            .n_embd = n_embd,
+            .vocab_size = vocab_size,
+            .rms_eps = rms_eps,
+            .final_logit_softcap = final_logit_softcap,
+            .embd_scale = @sqrt(@as(f32, @floatFromInt(n_embd))),
+            .sl_n_head = sl_n_head,
+            .sl_n_kv_head = sl_n_kv_head,
+            .sl_head_dim = sl_head_dim,
+            .sl_rope_theta = sl_rope_theta,
+            .sl_rope_dim = sl_rope_dim,
+            .sliding_window = sliding_window,
+            .gl_n_head = gl_n_head,
+            .gl_n_kv_head = gl_n_kv_head,
+            .gl_head_dim = gl_head_dim,
+            .gl_rope_theta = gl_rope_theta,
+            .gl_rope_dim = gl_rope_dim,
+            .gl_partial_rotary = gl_partial_rotary,
+            .n_experts = n_experts,
+            .top_k_experts = top_k_experts,
+            .moe_intermediate = moe_intermediate,
+            .dense_ff_dim = dense_ff_dim,
+            .per_layer_ff_dim = per_layer_ff_dim,
+            .global_layer_interval = global_layer_interval,
+            .layer_is_global = layer_is_global,
+            .per_layer_n_kv_head = per_layer_n_kv_head,
+            .n_kv_shared_layers = n_kv_shared_layers,
+            .kv_source = kv_source,
+            .ple_dim = ple_dim,
+            .ple_embd_scale = if (ple_dim > 0) @sqrt(@as(f32, @floatFromInt(ple_dim))) else 0.0,
+            .ple_proj_scale = if (ple_dim > 0) 1.0 / @sqrt(@as(f32, @floatFromInt(n_embd))) else 0.0,
+            .inv_sqrt_embd = 1.0 / @sqrt(@as(f32, @floatFromInt(n_embd))),
+            .fmt = f,
+            .be = be,
+            .allocator = allocator,
+            .eos_token_id = eos_token_id,
+            .n_head = sl_n_head,
+            .n_head_kv = sl_n_kv_head,
+            .max_seq_len = max_sl,
+            .kv_type_k = kv_type_k,
+            .kv_type_v = kv_type_v,
+            .tiered_cache = tiered_cache,
+            .mlx_bits = f.getMetaU32("bits") orelse default_mlx_bits,
+            .norm_add_one = false,
+        };
+
+        {
+            self.layer_keys = try allocator.alloc([]f32, nl);
+            errdefer allocator.free(self.layer_keys);
+            self.layer_values = try allocator.alloc([]f32, nl);
+            errdefer allocator.free(self.layer_values);
+
+            for (0..nl) |i| {
+                const is_gl = layer_is_global[i];
+                const lnkv: usize = per_layer_n_kv_head[i];
+                const lhd: usize = if (is_gl) gl_head_dim else sl_head_dim;
+                self.layer_kvd[i] = lnkv * lhd;
+
+                if (kv_source[i] != @as(u32, @intCast(i))) {
+                    self.layer_keys[i] = &.{};
+                    self.layer_values[i] = &.{};
+                } else {
+                    const slot_size = max_sl * self.layer_kvd[i];
+                    self.layer_keys[i] = try allocator.alloc(f32, slot_size);
+                    errdefer allocator.free(self.layer_keys[i]);
+                    self.layer_values[i] = try allocator.alloc(f32, slot_size);
+                    errdefer allocator.free(self.layer_values[i]);
+                }
+            }
+        }
+
+        if (tiered_cache) |tc| {
+            var ta = TieredBlockAllocator.init(tc, allocator);
+            self.seq_table = try ta.allocateSeqTable(nl);
+            errdefer ta.freeSeqTable(&self.seq_table);
+            try ta.appendBlock(&self.seq_table);
+            self.tiered_block_allocator = ta;
+        } else {
+            const paged_block_size: u16 = 256;
+            const blocks_per_layer = (max_sl + paged_block_size - 1) / paged_block_size;
+            const num_blocks = nl * blocks_per_layer;
+            const block_size = paged_block_size;
+            self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim_for_cache, num_blocks, block_size);
+            errdefer self.paged_cache.deinit();
+            self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
+            self.seq_table = try self.block_allocator.allocateSeqTable(nl);
+            errdefer self.block_allocator.freeSeqTable(&self.seq_table);
+            try self.block_allocator.appendBlock(&self.seq_table);
+        }
+
+        self.hidden = try allocator.alloc(f32, n_embd);
+        errdefer allocator.free(self.hidden);
+        self.hidden2 = try allocator.alloc(f32, n_embd);
+        errdefer allocator.free(self.hidden2);
+        self.q_buf = try allocator.alloc(f32, max_qkv_dim);
+        errdefer allocator.free(self.q_buf);
+        self.k_buf = try allocator.alloc(f32, max_kv_dim);
+        errdefer allocator.free(self.k_buf);
+        self.v_buf = try allocator.alloc(f32, max_kv_dim);
+        errdefer allocator.free(self.v_buf);
+        self.attn_out = try allocator.alloc(f32, max_qkv_dim);
+        errdefer allocator.free(self.attn_out);
+        const moe_buf_size = @max(moe_intermediate, 1);
+        self.ff_buf = try allocator.alloc(f32, moe_buf_size);
+        errdefer allocator.free(self.ff_buf);
+        self.ff_buf2 = try allocator.alloc(f32, @max(moe_buf_size, n_embd));
+        errdefer allocator.free(self.ff_buf2);
+        self.dense_gate = try allocator.alloc(f32, dense_ff_dim);
+        errdefer allocator.free(self.dense_gate);
+        self.dense_up = try allocator.alloc(f32, dense_ff_dim);
+        errdefer allocator.free(self.dense_up);
+        self.dense_out = try allocator.alloc(f32, n_embd);
+        errdefer allocator.free(self.dense_out);
+        self.router_input = try allocator.alloc(f32, n_embd);
+        errdefer allocator.free(self.router_input);
+        const router_buf_size = @max(n_experts, 1);
+        self.router_buf = try allocator.alloc(f32, router_buf_size);
+        errdefer allocator.free(self.router_buf);
+        self.logits_buf = try allocator.alloc(f32, vocab_size);
+        errdefer allocator.free(self.logits_buf);
+        self.scores = try allocator.alloc(f32, max_sl);
+        errdefer allocator.free(self.scores);
+
+        if (ple_dim > 0) {
+            self.ple_buf = try allocator.alloc(f32, ple_dim);
+            errdefer allocator.free(self.ple_buf);
+            self.ple_gate_buf = try allocator.alloc(f32, ple_dim);
+            errdefer allocator.free(self.ple_gate_buf);
+            self.ple_combined = try allocator.alloc(f32, nl * ple_dim);
+            errdefer allocator.free(self.ple_combined);
+        }
+
+        const pa = std.heap.page_allocator;
+        const cs: usize = default_chunk_size;
+        self.pf_hidden = try pa.alloc(f32, cs * n_embd);
+        errdefer pa.free(self.pf_hidden);
+        self.pf_hidden2 = try pa.alloc(f32, cs * n_embd);
+        errdefer pa.free(self.pf_hidden2);
+        self.pf_q = try pa.alloc(f32, cs * max_qkv_dim);
+        errdefer pa.free(self.pf_q);
+        self.pf_k = try pa.alloc(f32, cs * max_kv_dim);
+        errdefer pa.free(self.pf_k);
+        self.pf_v = try pa.alloc(f32, cs * max_kv_dim);
+        errdefer pa.free(self.pf_v);
+        self.pf_attn_out = try pa.alloc(f32, cs * max_qkv_dim);
+        errdefer pa.free(self.pf_attn_out);
+        self.pf_ff_gate = try pa.alloc(f32, cs * dense_ff_dim);
+        errdefer pa.free(self.pf_ff_gate);
+        self.pf_ff_up = try pa.alloc(f32, cs * dense_ff_dim);
+        errdefer pa.free(self.pf_ff_up);
+        self.pf_positions = try pa.alloc(u32, cs);
+        errdefer pa.free(self.pf_positions);
+
+        self.warmNormCache();
+
+        return self;
+    }
+
+    pub fn deinit(self: *Gemma4Model) void {
+        self.be.sync();
+        for (0..self.n_layers) |i| {
+            if (self.kv_source[i] == @as(u32, @intCast(i))) {
+                if (self.layer_keys[i].len > 0) self.allocator.free(self.layer_keys[i]);
+                if (self.layer_values[i].len > 0) self.allocator.free(self.layer_values[i]);
+            }
+        }
+        if (self.layer_keys.len > 0) self.allocator.free(self.layer_keys);
+        if (self.layer_values.len > 0) self.allocator.free(self.layer_values);
+        if (self.tiered_block_allocator) |*ta| {
+            ta.freeSeqTable(&self.seq_table);
+        } else {
+            self.block_allocator.freeSeqTable(&self.seq_table);
+            self.paged_cache.deinit();
+        }
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
+        if (self.ple_buf.len > 0) self.allocator.free(self.ple_buf);
+        if (self.ple_gate_buf.len > 0) self.allocator.free(self.ple_gate_buf);
+        if (self.ple_combined.len > 0) self.allocator.free(self.ple_combined);
+        if (self.image_hidden.len > 0) self.allocator.free(self.image_hidden);
+        if (self.eviction_scores.len > 0) self.allocator.free(self.eviction_scores);
+        if (self.eviction_keep.len > 0) self.allocator.free(self.eviction_keep);
+        const pa = std.heap.page_allocator;
+        const pf_bufs = .{
+            &self.pf_hidden, &self.pf_hidden2,  &self.pf_q,       &self.pf_k,
+            &self.pf_v,      &self.pf_attn_out, &self.pf_ff_gate, &self.pf_ff_up,
+        };
+        inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
+        if (self.pf_positions.len > 0) pa.free(self.pf_positions);
+        const bufs = .{
+            &self.hidden,     &self.hidden2,    &self.q_buf,
+            &self.k_buf,      &self.v_buf,      &self.attn_out,
+            &self.ff_buf,     &self.ff_buf2,    &self.dense_gate,
+            &self.dense_up,   &self.dense_out,  &self.router_input,
+            &self.router_buf, &self.logits_buf, &self.scores,
+        };
+        inline for (bufs) |buf| self.allocator.free(buf.*);
+    }
+
+    pub fn model(self: *Gemma4Model) Model {
+        return Model.from(Gemma4Model, self);
+    }
+
+    pub fn forward(self: *Gemma4Model, token_id: u32) !u32 {
+        if (self.kv_seq_len >= self.max_seq_len) {
+            if (self.kv_eviction_budget > 0) {
+                try self.evictKvCache();
+            } else {
+                return error.KVCacheFull;
+            }
+        } else if (self.kv_eviction_budget > 0 and
+            self.kv_seq_len > self.kv_eviction_budget and
+            self.kv_seq_len % kv_evict.compression_interval == 0)
+        {
+            try self.evictKvCache();
+        }
+
+        try model_mod.ensureKvBlock(self);
+
+        var t = self.perf.start();
+        var is_image_token = false;
+        if (self.image_embeddings) |vis_embd| {
+            if (self.image_pad_token_id != 0 and token_id == self.image_pad_token_id) {
+                const idx = self.visual_token_idx;
+                if (idx < self.n_visual_tokens) {
+                    const offset = @as(usize, idx) * self.n_embd;
+                    const end = offset + self.n_embd;
+                    if (end <= vis_embd.len) {
+                        @memcpy(self.hidden, vis_embd[offset..end]);
+                        is_image_token = true;
+                    }
+                    self.visual_token_idx = idx + 1;
+                }
+            }
+        }
+        if (!is_image_token) {
+            self.embLookup(token_id);
+        }
+        self.perf.end(.emb_lookup, t);
+
+        if (self.ple_dim > 0) {
+            t = self.perf.start();
+            const ple_token = if (is_image_token) @as(u32, 0) else token_id;
+            self.computePleEmbeddings(ple_token);
+            self.perf.end(.emb_lookup, t);
+        }
+
+        for (0..self.n_layers) |li| {
+            if (self.cancelled.load(.monotonic)) return error.Cancelled;
+            const l: u32 = @intCast(li);
+            if (l >= self.layer_skip_start and l < self.layer_skip_end) continue;
+            self.fmt.prefetchLayer(@intCast(li + 1));
+            try self.attention(l);
+            try self.dualFfnLayer(l);
+        }
+
+        t = self.perf.start();
+        const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, self.n_embd), self.hidden.ptr, self.hidden.len, self.rms_eps);
+        self.perf.end(.rms_norm, t);
+
+        t = self.perf.start();
+        const out_w = self.fmt.getTensor("output.weight") orelse
+            self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
+        self.doGemv(self.hidden.ptr, out_w, self.logits_buf.ptr, self.vocab_size, self.n_embd);
+        self.perf.end(.gemv_ffn, t);
+
+        self.be.sync();
+        if (self.final_logit_softcap > 0.0) self.applySoftcap();
+
+        self.kv_seq_len += 1;
+        self.perf.addToken();
+        return math_ops.argmax(self.logits_buf);
+    }
+
+    pub fn prefill(self: *Gemma4Model, token_ids: []const u32) !u32 {
+        if (token_ids.len == 0) return error.MissingTensor;
+        if (token_ids.len > self.max_seq_len) return error.KVCacheFull;
+
+        const pad_id = self.image_pad_token_id;
+        const has_image = self.image_embeddings != null and pad_id != 0 and self.n_visual_tokens > 0;
+
+        const emb_dtype = (self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor).dtype;
+        const has_gemm = switch (emb_dtype) {
+            .f32, .bf16, .f16, .q8_0, .q4_0, .q4_k, .q5_k, .q6_k => true,
+            else => false,
+        };
+        const cs: usize = if (has_gemm) self.chunk_size else 1;
+
+        if (has_image or self.n_experts > 0 or self.ple_dim > 0 or cs <= 1 or token_ids.len == 1) {
+            var last: u32 = 0;
+            var i: usize = 0;
+            while (i < token_ids.len) {
+                if (has_image and token_ids[i] == pad_id) {
+                    var run_end = i + 1;
+                    while (run_end < token_ids.len and token_ids[run_end] == pad_id) : (run_end += 1) {}
+                    const n_img: u32 = @intCast(run_end - i);
+                    try self.forwardImageBatch(n_img);
+                    last = 0;
+                    i = run_end;
+                } else {
+                    last = try self.forward(token_ids[i]);
+                    i += 1;
+                }
+            }
+            return last;
+        }
+
+        var offset: usize = 0;
+        while (offset < token_ids.len) {
+            const chunk_len = @min(cs, token_ids.len - offset);
+            try self.prefillChunk(token_ids[offset..][0..chunk_len], @as(u32, @intCast(offset)));
+            offset += chunk_len;
+        }
+
+        const last_in_chunk = (token_ids.len - 1) % cs;
+        const e: usize = self.n_embd;
+        @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+
+        const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);
+
+        const out_w = self.fmt.getTensor("output.weight") orelse
+            self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
+        self.doGemv(self.hidden.ptr, out_w, self.logits_buf.ptr, self.vocab_size, e);
+
+        self.be.sync();
+        if (self.final_logit_softcap > 0.0) self.applySoftcap();
+
+        self.kv_seq_len = token_ids.len;
+        self.perf.addToken();
+        return math_ops.argmax(self.logits_buf);
+    }
+
+    fn prefillChunk(self: *Gemma4Model, token_ids: []const u32, base_pos: u32) !void {
+        const n_tok = token_ids.len;
+        const e: usize = self.n_embd;
+
+        for (0..n_tok) |t| {
+            self.kv_seq_len = base_pos + t;
+            try model_mod.ensureKvBlock(self);
+        }
+
+        for (token_ids, 0..) |tid, t| {
+            self.embLookup(tid);
+            @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+        }
+
+        for (0..n_tok) |t| {
+            self.pf_positions[t] = base_pos + @as(u32, @intCast(t));
+        }
+
+        if (self.ple_dim > 0 and n_tok > 0) {
+            @memcpy(self.hidden, self.pf_hidden[(n_tok - 1) * e ..][0..e]);
+            self.computePleEmbeddings(token_ids[n_tok - 1]);
+        }
+
+        for (0..self.n_layers) |li| {
+            if (self.cancelled.load(.monotonic)) return error.Cancelled;
+            self.fmt.prefetchLayer(@intCast(li + 1));
+            try self.prefillAttention(@intCast(li), n_tok);
+            try self.prefillDenseFfn(@intCast(li), n_tok);
+
+            if (self.ple_dim > 0) {
+                for (0..n_tok) |t| {
+                    @memcpy(self.hidden, self.pf_hidden[t * e ..][0..e]);
+                    try self.applyPle(@intCast(li));
+                    @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+                }
+            }
+
+            if (self.fmt.layerTensor(@intCast(li), "layer_output_scale.weight")) |scale_t| {
+                self.be.sync();
+                const scale_val: f32 = blk: {
+                    if (scale_t.dtype == .bf16) {
+                        const ptr: *const u16 = @ptrCast(@alignCast(scale_t.data_ptr));
+                        break :blk quant.bf16ToF32(ptr.*);
+                    } else {
+                        const ptr: *const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
+                        break :blk ptr.*;
+                    }
+                };
+                for (0..n_tok) |t| {
+                    const base = t * e;
+                    for (0..e) |i| self.pf_hidden[base + i] *= scale_val;
+                }
+            }
+        }
+
+        self.kv_seq_len = base_pos + n_tok;
+    }
+
+    fn prefillAttention(self: *Gemma4Model, li: u32, n_tok: usize) !void {
+        const e: usize = self.n_embd;
+        const is_global = self.layer_is_global[li];
+        const has_own_kv = (self.kv_source[li] == li);
+
+        const src_layer = self.kv_source[li];
+        const src_is_global = self.layer_is_global[src_layer];
+        const nh: usize = if (is_global) self.gl_n_head else self.sl_n_head;
+        const nkv: usize = self.per_layer_n_kv_head[src_layer];
+        const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
+        const qkv_dim = nh * hd;
+        const kv_dim = nkv * hd;
+
+        const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+
+        const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
+        self.doGemm(self.pf_hidden2.ptr, qw, self.pf_q.ptr, n_tok, qkv_dim, e);
+
+        if (has_own_kv) {
+            const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
+            const vw = self.fmt.layerTensor(li, "attn_v.weight");
+            self.doGemm(self.pf_hidden2.ptr, kw, self.pf_k.ptr, n_tok, kv_dim, e);
+            if (vw) |vw_t| {
+                self.doGemm(self.pf_hidden2.ptr, vw_t, self.pf_v.ptr, n_tok, kv_dim, e);
+            } else {
+                self.be.sync();
+                @memcpy(self.pf_v[0 .. n_tok * kv_dim], self.pf_k[0 .. n_tok * kv_dim]);
+            }
+
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
+                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
+            }
+            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |kn| {
+                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
+            }
+            if (vw == null) {
+                self.be.sync();
+                rmsNormPlainMulti(self.pf_v.ptr, n_tok * nkv, hd, self.rms_eps);
+            }
+
+            if (is_global) {
+                const rd: usize = @intFromFloat(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary);
+                const rd_even = rd & ~@as(usize, 1);
+                if (rd_even > 0) {
+                    self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd_even, self.gl_rope_theta);
+                    self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, rd_even, self.gl_rope_theta);
+                }
+            } else {
+                const rd: usize = self.sl_rope_dim;
+                self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd, self.sl_rope_theta);
+                self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, rd, self.sl_rope_theta);
+            }
+
+            self.be.sync();
+            const kv_view = self.getLayerKvView(li);
+            for (0..n_tok) |t| {
+                const pos = self.pf_positions[t];
+                const k_off = @as(usize, pos) * kv_dim;
+                const v_off = @as(usize, pos) * kv_dim;
+                @memcpy(kv_view.keys[k_off..][0..kv_dim], self.pf_k[t * kv_dim ..][0..kv_dim]);
+                @memcpy(kv_view.values[v_off..][0..kv_dim], self.pf_v[t * kv_dim ..][0..kv_dim]);
+            }
+        } else {
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
+                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
+            }
+            if (is_global) {
+                const rd: usize = @intFromFloat(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary);
+                const rd_even = rd & ~@as(usize, 1);
+                if (rd_even > 0) {
+                    self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd_even, self.gl_rope_theta);
+                }
+            } else {
+                const rd: usize = self.sl_rope_dim;
+                self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd, self.sl_rope_theta);
+            }
+        }
+
+        self.be.sync();
+        const kv_view = self.getLayerKvView(li);
+        const kv_keys_bytes: []u8 = std.mem.sliceAsBytes(kv_view.keys);
+        const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
+        const scale: f32 = attn_scale;
+
+        for (0..n_tok) |t| {
+            const pos = self.pf_positions[t];
+            const sl = @as(usize, pos) + 1;
+
+            if (!has_own_kv) {
+                const k_off = @as(usize, pos) * kv_dim;
+                const v_off = @as(usize, pos) * kv_dim;
+                @memcpy(self.k_buf[0..kv_dim], kv_view.keys[k_off..][0..kv_dim]);
+                @memcpy(self.v_buf[0..kv_dim], kv_view.values[v_off..][0..kv_dim]);
+            } else {
+                @memcpy(self.k_buf[0..kv_dim], self.pf_k[t * kv_dim ..][0..kv_dim]);
+                @memcpy(self.v_buf[0..kv_dim], self.pf_v[t * kv_dim ..][0..kv_dim]);
+            }
+
+            @memcpy(self.q_buf[0..qkv_dim], self.pf_q[t * qkv_dim ..][0..qkv_dim]);
+
+            if (!is_global and self.sliding_window > 0) {
+                const win: usize = @min(sl, self.sliding_window);
+                const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
+                attn_ops.scaledDotProductAttention(
+                    self.q_buf.ptr,
+                    kv_keys_bytes,
+                    kv_values_bytes,
+                    self.k_buf[0..kv_dim],
+                    self.v_buf[0..kv_dim],
+                    self.attn_out.ptr,
+                    self.scores.ptr,
+                    nh,
+                    nkv,
+                    hd,
+                    pos,
+                    scale,
+                    self.be,
+                    .{ .start = start, .len = win },
+                    0,
+                    .f32,
+                    .f32,
+                );
+            } else if (hd > gpu_sdpa_max_head_dim) {
+                attn_ops.scaledDotProductAttention(
+                    self.q_buf.ptr,
+                    kv_keys_bytes,
+                    kv_values_bytes,
+                    self.k_buf[0..kv_dim],
+                    self.v_buf[0..kv_dim],
+                    self.attn_out.ptr,
+                    self.scores.ptr,
+                    nh,
+                    nkv,
+                    hd,
+                    pos,
+                    scale,
+                    self.be,
+                    .{ .start = 0, .len = sl },
+                    0,
+                    .f32,
+                    .f32,
+                );
+            } else {
+                attn_ops.scaledDotProductAttention(
+                    self.q_buf.ptr,
+                    kv_keys_bytes,
+                    kv_values_bytes,
+                    self.k_buf[0..kv_dim],
+                    self.v_buf[0..kv_dim],
+                    self.attn_out.ptr,
+                    self.scores.ptr,
+                    nh,
+                    nkv,
+                    hd,
+                    pos,
+                    scale,
+                    self.be,
+                    null,
+                    0,
+                    .f32,
+                    .f32,
+                );
+            }
+
+            self.be.sync();
+            @memcpy(self.pf_attn_out[t * qkv_dim ..][0..qkv_dim], self.attn_out[0..qkv_dim]);
+        }
+
+        const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
+        self.doGemm(self.pf_attn_out.ptr, ow, self.pf_hidden2.ptr, n_tok, e, qkv_dim);
+
+        if (self.fmt.layerTensor(li, "post_attention_norm.weight")) |post_norm| {
+            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        }
+        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+    }
+
+    fn prefillDenseFfn(self: *Gemma4Model, li: u32, n_tok: usize) !void {
+        const e: usize = self.n_embd;
+        const ff: usize = self.per_layer_ff_dim[li];
+
+        const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+
+        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
+        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
+        self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
+        self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
+
+        self.be.geluMul(self.pf_ff_gate.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, n_tok * ff);
+
+        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
+        self.doGemm(self.pf_ff_gate.ptr, dw, self.pf_hidden2.ptr, n_tok, e, ff);
+
+        if (self.fmt.layerTensor(li, "post_ffw_norm_1.weight")) |post_norm| {
+            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        }
+
+        if (self.fmt.layerTensor(li, "post_ffw_norm.weight")) |post_norm| {
+            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        }
+
+        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+    }
+
+    fn doGemm(self: *Gemma4Model, x: [*]const f32, t: TensorInfo, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
+        switch (t.dtype) {
+            .f32, .bf16, .f16, .q8_0, .q4_0, .q4_k, .q5_k, .q6_k => {
+                self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n_tok, n_out, n_in);
+            },
+            else => {
+                for (0..n_tok) |i| {
+                    self.doGemv(x + i * n_in, t, y + i * n_out, n_out, n_in);
+                }
+            },
+        }
+    }
+
+    fn forwardImageBatch(self: *Gemma4Model, n_tokens: u32) !void {
+        const np: usize = n_tokens;
+        const ed: usize = self.n_embd;
+        const vis_embd = self.image_embeddings orelse return;
+
+        if (self.kv_seq_len + np > self.max_seq_len) return error.KVCacheFull;
+
+        const saved_seq_len = self.kv_seq_len;
+        for (0..np) |_| {
+            try model_mod.ensureKvBlock(self);
+            self.kv_seq_len += 1;
+        }
+        self.kv_seq_len = saved_seq_len;
+
+        const needed = np * ed;
+        if (self.image_hidden.len < needed) {
+            if (self.image_hidden.len > 0) self.allocator.free(self.image_hidden);
+            self.image_hidden = self.allocator.alloc(f32, needed) catch return error.OutOfMemory;
+        }
+        const all_hidden = self.image_hidden[0..needed];
+
+        const vis_start_idx = self.visual_token_idx;
+        for (0..np) |i| {
+            const idx = vis_start_idx + @as(u32, @intCast(i));
+            if (idx >= self.n_visual_tokens) break;
+            const src_off = @as(usize, idx) * ed;
+            @memcpy(all_hidden[i * ed ..][0..ed], vis_embd[src_off..][0..ed]);
+        }
+        self.visual_token_idx = vis_start_idx + @as(u32, @intCast(np));
+
+        if (self.ple_dim > 0) self.computePleEmbeddings(0);
+
+        const image_start = self.kv_seq_len;
+        const image_end = image_start + np;
+
+        for (0..self.n_layers) |li| {
+            if (self.cancelled.load(.monotonic)) return error.Cancelled;
+            self.fmt.prefetchLayer(@intCast(li + 1));
+
+            const layer_idx: u32 = @intCast(li);
+            const is_global = self.layer_is_global[li];
+            const has_own_kv = (self.kv_source[li] == li);
+            const src_layer = self.kv_source[li];
+            const src_is_global = self.layer_is_global[src_layer];
+            const nkv: usize = self.per_layer_n_kv_head[src_layer];
+            const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
+            const kv_dim = nkv * hd;
+
+            if (has_own_kv) {
+                const kv_view = self.getLayerKvView(li);
+                const kw = self.fmt.layerTensor(layer_idx, "attn_k.weight") orelse return error.MissingTensor;
+                const vw = self.fmt.layerTensor(layer_idx, "attn_v.weight");
+                const norm_w = self.fmt.layerTensor(layer_idx, "attn_norm.weight") orelse return error.MissingTensor;
+
+                for (0..np) |ti| {
+                    const h = all_hidden[ti * ed ..][0..ed];
+                    self.be.rmsNorm(h.ptr, self.normAsF32(norm_w, ed), self.hidden2.ptr, ed, self.rms_eps);
+
+                    self.doGemv(self.hidden2.ptr, kw, self.k_buf.ptr, kv_dim, ed);
+                    if (vw) |vw_t| {
+                        self.doGemv(self.hidden2.ptr, vw_t, self.v_buf.ptr, kv_dim, ed);
+                    } else {
+                        self.be.sync();
+                        @memcpy(self.v_buf[0..kv_dim], self.k_buf[0..kv_dim]);
+                    }
+
+                    if (self.fmt.layerTensor(layer_idx, "attn_k_norm.weight")) |kn| {
+                        self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, hd), nkv, hd, self.rms_eps);
+                    }
+                    if (vw == null) {
+                        self.be.sync();
+                        rmsNormPlainMulti(self.v_buf.ptr, nkv, hd, self.rms_eps);
+                    }
+
+                    const pos = image_start + ti;
+                    if (is_global) {
+                        const rd: usize = @intFromFloat(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary);
+                        const rd_even = rd & ~@as(usize, 1);
+                        if (rd_even > 0) self.be.rope(self.k_buf.ptr, pos, nkv, hd, rd_even, self.gl_rope_theta);
+                    } else {
+                        self.be.rope(self.k_buf.ptr, pos, nkv, hd, self.sl_rope_dim, self.sl_rope_theta);
+                    }
+
+                    self.be.sync();
+                    const k_off = pos * kv_dim;
+                    const v_off = pos * kv_dim;
+                    @memcpy(kv_view.keys[k_off..][0..kv_dim], self.k_buf[0..kv_dim]);
+                    @memcpy(kv_view.values[v_off..][0..kv_dim], self.v_buf[0..kv_dim]);
+                }
+            }
+
+            for (0..np) |ti| {
+                @memcpy(self.hidden, all_hidden[ti * ed ..][0..ed]);
+
+                self.kv_seq_len = image_start + ti;
+                self.non_causal_attn = true;
+                self.image_batch_end = image_end;
+
+                try self.attention(layer_idx);
+                try self.dualFfnLayer(layer_idx);
+
+                @memcpy(all_hidden[ti * ed ..][0..ed], self.hidden);
+            }
+        }
+
+        self.kv_seq_len = image_end;
+        self.non_causal_attn = false;
+        self.image_batch_end = 0;
+    }
+
+    pub fn resetCache(self: *Gemma4Model) void {
+        model_mod.resetKvCache(self);
+    }
+
+    pub fn cancel(self: *Gemma4Model) void {
+        model_mod.signalCancel(&self.cancelled);
+    }
+
+    pub fn getBlockTable(self: *Gemma4Model) []const u32 {
+        return self.seq_table.block_table[0];
+    }
+
+    inline fn layerVType(self: *const Gemma4Model, li: u32) kv_quant.KvQuantType {
+        if (self.kv_boundary_v == 0) return self.kv_type_v;
+        const b = self.kv_boundary_v;
+        if (li < b or li >= self.n_layers - b) return .f16;
+        return self.kv_type_v;
+    }
+
+    fn evictKvCache(self: *Gemma4Model) !void {
+        const seq_len = self.kv_seq_len;
+        if (seq_len == 0) return;
+
+        if (self.eviction_scores.len == 0) {
+            self.eviction_scores = try self.allocator.alloc(f32, self.max_seq_len);
+        }
+        if (self.eviction_keep.len == 0) {
+            self.eviction_keep = try self.allocator.alloc(bool, self.max_seq_len);
+        }
+
+        const layer0_kv = self.getLayerKvView(0);
+        const kvd0 = self.layer_kvd[self.kv_source[0]];
+
+        if (self.tri_calibrations) |cals| {
+            if (self.tri_scratch.len == 0) {
+                self.tri_scratch = try self.allocator.alloc(f32, self.n_head * self.max_seq_len);
+            }
+            const hd = kvd0 / self.n_head_kv;
+            kv_evict.scorePositionsTri(
+                layer0_kv.keys.ptr,
+                self.eviction_scores.ptr,
+                seq_len,
+                hd,
+                self.n_head_kv,
+                self.n_head,
+                self.kv_seq_len,
+                cals,
+                self.tri_scratch,
+            );
+        } else {
+            kv_evict.scorePositions(layer0_kv.keys.ptr, self.eviction_scores.ptr, seq_len, kvd0);
+        }
+
+        const budget: usize = self.kv_eviction_budget;
+        const new_len = kv_evict.selectVictims(
+            self.eviction_scores.ptr,
+            self.eviction_keep.ptr,
+            seq_len,
+            budget,
+            kv_evict.default_sink_size,
+            kv_evict.default_recent_window,
+        );
+
+        for (0..self.n_layers) |li| {
+            if (self.kv_source[li] != @as(u32, @intCast(li))) continue;
+
+            const kvd = self.layer_kvd[li];
+            _ = kv_evict.compactCache(self.layer_keys[li].ptr, self.eviction_keep.ptr, seq_len, kvd);
+            _ = kv_evict.compactCache(self.layer_values[li].ptr, self.eviction_keep.ptr, seq_len, kvd);
+        }
+
+        self.eviction_count += 1;
+        if (self.eviction_count % 4 == 0 and self.kv_eviction_budget < self.max_seq_len - 64) {
+            self.kv_eviction_budget += 64;
+        }
+
+        std.log.info("gemma4: KV eviction {d} -> {d} positions (budget={d}, evictions={d})", .{ seq_len, new_len, self.kv_eviction_budget, self.eviction_count });
+        self.kv_seq_len = new_len;
+    }
+
+    fn getLayerKvView(self: *Gemma4Model, layer: usize) struct { keys: []f32, values: []f32 } {
+        const src_layer = self.kv_source[layer];
+        return .{
+            .keys = self.layer_keys[src_layer],
+            .values = self.layer_values[src_layer],
+        };
+    }
+
+    const PagedKvView = @import("../kvcache/manager.zig").PagedKvView;
+
+    fn getPagedKvView(self: *Gemma4Model, layer: usize) PagedKvView {
+        return .{
+            .block_table = self.seq_table.block_table[self.kv_source[layer]],
+            .blocks = self.paged_cache.blocks,
+            .block_size = self.paged_cache.block_size,
+            .kv_dim = self.paged_cache.kv_dim,
+            .seq_len = self.kv_seq_len,
+        };
+    }
+
+    fn isMultiBlock(self: *Gemma4Model, layer: usize) bool {
+        return self.seq_table.block_table[self.kv_source[layer]].len > 1;
+    }
+
+    fn attention(self: *Gemma4Model, li: u32) !void {
+        const e: usize = self.n_embd;
+        const is_global = self.layer_is_global[li];
+        const has_own_kv = (self.kv_source[li] == li);
+
+        const src_layer = self.kv_source[li];
+        const src_is_global = self.layer_is_global[src_layer];
+        const nh: usize = if (is_global) self.gl_n_head else self.sl_n_head;
+        const nkv: usize = self.per_layer_n_kv_head[src_layer];
+        const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
+        const qkv_dim = nh * hd;
+        const kv_dim = nkv * hd;
+
+        var t = self.perf.start();
+        const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, e, self.rms_eps);
+        self.perf.end(.rms_norm, t);
+
+        t = self.perf.start();
+        const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
+        if (has_own_kv) {
+            const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
+            const vw = self.fmt.layerTensor(li, "attn_v.weight");
+            self.be.beginBatch();
+            self.doGemv(self.hidden2.ptr, qw, self.q_buf.ptr, qkv_dim, e);
+            self.doGemv(self.hidden2.ptr, kw, self.k_buf.ptr, kv_dim, e);
+            if (vw) |vw_t| {
+                self.doGemv(self.hidden2.ptr, vw_t, self.v_buf.ptr, kv_dim, e);
+                self.be.endBatch();
+            } else {
+                self.be.endBatch();
+                self.be.sync();
+                @memcpy(self.v_buf[0..kv_dim], self.k_buf[0..kv_dim]);
+            }
+            self.perf.end(.gemv_qkv, t);
+
+            t = self.perf.start();
+            const qn_t = self.fmt.layerTensor(li, "attn_q_norm.weight");
+            const kn_t = self.fmt.layerTensor(li, "attn_k_norm.weight");
+            if (qn_t != null and kn_t != null) self.be.beginBatch();
+            if (qn_t) |qn| self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
+            if (kn_t) |kn| self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, hd), nkv, hd, self.rms_eps);
+            if (qn_t != null and kn_t != null) self.be.endBatch();
+            if (vw == null) {
+                self.be.sync();
+                rmsNormPlainMulti(self.v_buf.ptr, nkv, hd, self.rms_eps);
+            }
+            self.perf.end(.rms_norm, t);
+
+            t = self.perf.start();
+            if (is_global) {
+                const rd: usize = @intFromFloat(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary);
+                const rd_even = rd & ~@as(usize, 1);
+                if (rd_even > 0) {
+                    self.be.beginBatch();
+                    self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd_even, self.gl_rope_theta);
+                    self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rd_even, self.gl_rope_theta);
+                    self.be.endBatch();
+                }
+            } else {
+                const rd: usize = self.sl_rope_dim;
+                self.be.beginBatch();
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd, self.sl_rope_theta);
+                self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rd, self.sl_rope_theta);
+                self.be.endBatch();
+            }
+            self.perf.end(.rope, t);
+        } else {
+            t = self.perf.start();
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
+                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
+            }
+            self.perf.end(.rms_norm, t);
+
+            t = self.perf.start();
+            if (is_global) {
+                const rd: usize = @intFromFloat(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary);
+                const rd_even = rd & ~@as(usize, 1);
+                if (rd_even > 0) {
+                    self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd_even, self.gl_rope_theta);
+                }
+            } else {
+                const rd: usize = self.sl_rope_dim;
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd, self.sl_rope_theta);
+            }
+            self.perf.end(.rope, t);
+        }
+
+        t = self.perf.start();
+
+        const kv_view = self.getLayerKvView(li);
+        const src_kvd = self.layer_kvd[src_layer];
+        const kv_keys_bytes: []u8 = std.mem.sliceAsBytes(kv_view.keys);
+        const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
+        const scale: f32 = attn_scale;
+
+        const sl = self.kv_seq_len + 1;
+
+        if (!has_own_kv) {
+            const k_off = self.kv_seq_len * src_kvd;
+            const v_off = self.kv_seq_len * src_kvd;
+            @memcpy(self.k_buf[0..src_kvd], kv_view.keys[k_off..][0..src_kvd]);
+            @memcpy(self.v_buf[0..src_kvd], kv_view.values[v_off..][0..src_kvd]);
+        }
+
+        if (self.non_causal_attn and self.image_batch_end > 0) {
+            attn_ops.scaledDotProductAttention(
+                self.q_buf.ptr,
+                kv_keys_bytes,
+                kv_values_bytes,
+                self.k_buf[0..kv_dim],
+                self.v_buf[0..kv_dim],
+                self.attn_out.ptr,
+                self.scores.ptr,
+                nh,
+                nkv,
+                hd,
+                self.kv_seq_len,
+                scale,
+                self.be,
+                .{ .start = 0, .len = self.image_batch_end },
+                0,
+                .f32,
+                .f32,
+            );
+        } else if (!is_global and self.sliding_window > 0) {
+            const win: usize = @min(sl, self.sliding_window);
+            const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
+            attn_ops.scaledDotProductAttention(
+                self.q_buf.ptr,
+                kv_keys_bytes,
+                kv_values_bytes,
+                self.k_buf[0..kv_dim],
+                self.v_buf[0..kv_dim],
+                self.attn_out.ptr,
+                self.scores.ptr,
+                nh,
+                nkv,
+                hd,
+                self.kv_seq_len,
+                scale,
+                self.be,
+                .{ .start = start, .len = win },
+                0,
+                .f32,
+                .f32,
+            );
+        } else if (hd > gpu_sdpa_max_head_dim) {
+            attn_ops.scaledDotProductAttention(
+                self.q_buf.ptr,
+                kv_keys_bytes,
+                kv_values_bytes,
+                self.k_buf[0..kv_dim],
+                self.v_buf[0..kv_dim],
+                self.attn_out.ptr,
+                self.scores.ptr,
+                nh,
+                nkv,
+                hd,
+                self.kv_seq_len,
+                scale,
+                self.be,
+                .{ .start = 0, .len = sl },
+                0,
+                .f32,
+                .f32,
+            );
+        } else if (self.isMultiBlock(li)) {
+            self.be.sdpaPaged(
+                self.q_buf.ptr,
+                self.getPagedKvView(li),
+                self.k_buf.ptr,
+                self.v_buf.ptr,
+                self.attn_out.ptr,
+                nh,
+                nkv,
+                hd,
+                scale,
+                .f32,
+                .f32,
+            );
+        } else {
+            attn_ops.scaledDotProductAttention(
+                self.q_buf.ptr,
+                kv_keys_bytes,
+                kv_values_bytes,
+                self.k_buf[0..kv_dim],
+                self.v_buf[0..kv_dim],
+                self.attn_out.ptr,
+                self.scores.ptr,
+                nh,
+                nkv,
+                hd,
+                self.kv_seq_len,
+                scale,
+                self.be,
+                null,
+                0,
+                .f32,
+                .f32,
+            );
+        }
+        self.perf.end(.sdpa, t);
+
+        t = self.perf.start();
+        const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
+        self.doGemv(self.attn_out.ptr, ow, self.hidden2.ptr, e, qkv_dim);
+        self.perf.end(.gemv_out, t);
+
+        t = self.perf.start();
+        if (self.fmt.layerTensor(li, "post_attention_norm.weight")) |post_norm| {
+            self.be.rmsNorm(self.hidden2.ptr, self.normAsF32(post_norm, e), self.hidden2.ptr, e, self.rms_eps);
+        }
+        self.be.add(self.hidden.ptr, self.hidden2.ptr, self.hidden.ptr, e);
+        self.perf.end(.add, t);
+    }
+
+    fn dualFfnLayer(self: *Gemma4Model, li: u32) !void {
+        const e: usize = self.n_embd;
+        const has_moe = self.n_experts > 0 and self.fmt.layerTensor(li, "ffn_gate_inp.weight") != null;
+
+        try self.denseFfn(li);
+
+        if (has_moe) {
+            try self.moeFfn(li);
+
+            const t_combine = self.perf.start();
+
+            const moe_out = self.attn_out[0..e];
+            self.be.add(self.dense_out.ptr, moe_out.ptr, self.dense_out.ptr, e);
+
+            if (self.fmt.layerTensor(li, "post_ffw_norm.weight")) |post_norm| {
+                self.be.rmsNorm(self.dense_out.ptr, self.normAsF32(post_norm, e), self.dense_out.ptr, e, self.rms_eps);
+            }
+
+            self.be.add(self.hidden.ptr, self.dense_out.ptr, self.hidden.ptr, e);
+            self.perf.end(.add, t_combine);
+        } else {
+            const t_dense = self.perf.start();
+            if (self.fmt.layerTensor(li, "post_ffw_norm.weight")) |post_norm| {
+                self.be.rmsNorm(self.dense_out.ptr, self.normAsF32(post_norm, e), self.dense_out.ptr, e, self.rms_eps);
+            }
+            self.be.add(self.hidden.ptr, self.dense_out.ptr, self.hidden.ptr, e);
+            self.perf.end(.add, t_dense);
+        }
+
+        if (self.ple_dim > 0) {
+            try self.applyPle(li);
+        }
+
+        if (self.fmt.layerTensor(li, "layer_output_scale.weight")) |scale_t| {
+            const t_scale = self.perf.start();
+            self.be.sync();
+            const scale_val: f32 = blk: {
+                if (scale_t.dtype == .bf16) {
+                    const ptr: *const u16 = @ptrCast(@alignCast(scale_t.data_ptr));
+                    break :blk quant.bf16ToF32(ptr.*);
+                } else {
+                    const ptr: *const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
+                    break :blk ptr.*;
+                }
+            };
+            for (0..e) |i| self.hidden[i] *= scale_val;
+            self.perf.end(.add, t_scale);
+        }
+    }
+
+    fn denseFfn(self: *Gemma4Model, li: u32) !void {
+        const e: usize = self.n_embd;
+        const ff: usize = self.per_layer_ff_dim[li];
+
+        var t = self.perf.start();
+        const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, e, self.rms_eps);
+        self.perf.end(.rms_norm, t);
+
+        t = self.perf.start();
+        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
+        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
+        if (self.megakernel_enabled and (gw.dtype == .q8_0 or gw.dtype == .q4_k or gw.dtype == .q4_0 or gw.dtype == .q5_k or gw.dtype == .q6_k)) {
+            switch (self.be) {
+                inline else => |be| {
+                    if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
+                        switch (gw.dtype) {
+                            .q8_0 => be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gw.data_ptr, uw.data_ptr, self.dense_gate.ptr, ff, e),
+                            .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K"))
+                                be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gw.data_ptr, uw.data_ptr, self.dense_gate.ptr, ff, e),
+                            .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K"))
+                                be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gw.data_ptr, uw.data_ptr, self.dense_gate.ptr, ff, e),
+                            .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K"))
+                                be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gw.data_ptr, uw.data_ptr, self.dense_gate.ptr, ff, e),
+                            .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40"))
+                                be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gw.data_ptr, uw.data_ptr, self.dense_gate.ptr, ff, e),
+                            else => {},
+                        }
+                    }
+                },
+            }
+        } else {
+            self.doGemv(self.hidden2.ptr, gw, self.dense_gate.ptr, ff, e);
+            self.doGemv(self.hidden2.ptr, uw, self.dense_up.ptr, ff, e);
+            self.perf.end(.gemv_ffn, t);
+            t = self.perf.start();
+            self.be.geluMul(self.dense_gate.ptr, self.dense_up.ptr, self.dense_gate.ptr, ff);
+        }
+        self.perf.end(.gemv_ffn, t);
+
+        t = self.perf.start();
+        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
+        self.doGemv(self.dense_gate.ptr, dw, self.dense_out.ptr, e, ff);
+        self.perf.end(.gemv_ffn, t);
+
+        t = self.perf.start();
+        if (self.fmt.layerTensor(li, "post_ffw_norm_1.weight")) |post_norm| {
+            self.be.rmsNorm(self.dense_out.ptr, self.normAsF32(post_norm, e), self.dense_out.ptr, e, self.rms_eps);
+        }
+        self.perf.end(.rms_norm, t);
+    }
+
+    fn moeFfn(self: *Gemma4Model, li: u32) !void {
+        const e: usize = self.n_embd;
+        const ff: usize = self.moe_intermediate;
+        const n_exp: usize = self.n_experts;
+        const n_active: usize = self.top_k_experts;
+
+        const t0 = self.perf.start();
+        if (self.fmt.layerTensor(li, "pre_ffw_norm_2.weight")) |norm_w| {
+            self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, e, self.rms_eps);
+        }
+        self.perf.end(.rms_norm, t0);
+
+        var t = self.perf.start();
+        self.be.sync();
+        rmsNormPlain(self.router_input.ptr, self.hidden.ptr, e, self.rms_eps);
+
+        const inv_sqrt_embd = self.inv_sqrt_embd;
+        if (self.fmt.layerTensor(li, "ffn_gate_inp.scale")) |scale_t| {
+            const scale_ptr: [*]const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
+            for (0..e) |i| self.router_input[i] *= inv_sqrt_embd * scale_ptr[i];
+        } else {
+            for (0..e) |i| self.router_input[i] *= inv_sqrt_embd;
+        }
+
+        const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
+        self.doGemv(self.router_input.ptr, rw, self.router_buf.ptr, n_exp, e);
+        self.be.sync();
+        self.perf.end(.gemv_ffn, t);
+
+        softmaxInPlace(self.router_buf[0..n_exp]);
+
+        var top_experts: [max_active_experts]usize = undefined;
+        var top_scores: [max_active_experts]f32 = undefined;
+        std.debug.assert(n_active <= max_active_experts);
+        math_ops.topKExperts(self.router_buf[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
+
+        var sum_scores: f32 = 0.0;
+        for (0..n_active) |i| sum_scores += top_scores[i];
+        if (sum_scores > 0.0) {
+            const inv_sum = 1.0 / sum_scores;
+            for (0..n_active) |i| top_scores[i] *= inv_sum;
+        }
+
+        if (self.fmt.layerTensor(li, "ffn_down_exps.scale")) |exp_scale_t| {
+            const exp_scale: [*]const f32 = @ptrCast(@alignCast(exp_scale_t.data_ptr));
+            for (0..n_active) |i| top_scores[i] *= exp_scale[top_experts[i]];
+        }
+
+        const fused_gate_up = self.fmt.layerTensor(li, "ffn_gate_up_exps.weight");
+        const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight");
+        const up_exps = self.fmt.layerTensor(li, "ffn_up_exps.weight");
+        const down_exps = self.fmt.layerTensor(li, "ffn_down_exps.weight");
+
+        const has_fused = fused_gate_up != null and down_exps != null;
+        const has_separate = gate_exps != null and up_exps != null and down_exps != null;
+
+        if (!has_fused and !has_separate) {
+            std.log.err("MoE missing: layer={d} fused={} gate={} up={} down={}", .{ li, fused_gate_up != null, gate_exps != null, up_exps != null, down_exps != null });
+            return error.MissingTensor;
+        }
+
+        var fused_stride: usize = 0;
+        var gate_stride: usize = 0;
+        var up_stride: usize = 0;
+        var down_stride: usize = 0;
+        if (has_fused) {
+            fused_stride = expertStride(fused_gate_up.?);
+            down_stride = expertStride(down_exps.?);
+        } else if (has_separate) {
+            gate_stride = expertStride(gate_exps.?);
+            up_stride = expertStride(up_exps.?);
+            down_stride = expertStride(down_exps.?);
+        }
+
+        const moe_out = self.attn_out[0..e];
+        @memset(moe_out, 0);
+
+        for (0..n_active) |ti| {
+            const ei = top_experts[ti];
+            const mix_weight = top_scores[ti];
+
+            var used_fused_kernel = false;
+            if (has_fused) {
+                const fused_t = fused_gate_up.?;
+                const data = fused_t.data_ptr + ei * fused_stride;
+                const row_bytes = expertRowBytes(fused_t, 2 * ff, self.n_embd);
+                const gate_data = data;
+                const up_data = data + ff * row_bytes;
+
+                if (self.megakernel_enabled and (fused_t.dtype == .q4_k or fused_t.dtype == .q5_k or fused_t.dtype == .q6_k or fused_t.dtype == .q4_0 or fused_t.dtype == .q8_0)) {
+                    switch (self.be) {
+                        inline else => |be| {
+                            if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
+                                switch (fused_t.dtype) {
+                                    .q8_0 => be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K"))
+                                        be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K"))
+                                        be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K"))
+                                        be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40"))
+                                        be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    else => {},
+                                }
+                            }
+                        },
+                    }
+                    used_fused_kernel = true;
+                } else {
+                    const ops = [_]backend_mod.GemvOp{
+                        .{ .w = .{ .data = gate_data, .dtype = fused_t.dtype }, .y = self.ff_buf.ptr, .n = ff },
+                        .{ .w = .{ .data = up_data, .dtype = fused_t.dtype }, .y = self.ff_buf2.ptr, .n = ff },
+                    };
+                    self.be.gemvMulti(self.hidden2.ptr, &ops, e);
+                }
+            } else {
+                const gate_data = gate_exps.?.data_ptr + ei * gate_stride;
+                const up_data = up_exps.?.data_ptr + ei * up_stride;
+                const dtype = gate_exps.?.dtype;
+
+                if (self.megakernel_enabled and (dtype == .q4_k or dtype == .q5_k or dtype == .q6_k or dtype == .q4_0 or dtype == .q8_0)) {
+                    switch (self.be) {
+                        inline else => |be| {
+                            if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
+                                switch (dtype) {
+                                    .q8_0 => be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K"))
+                                        be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K"))
+                                        be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K"))
+                                        be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40"))
+                                        be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e),
+                                    else => {},
+                                }
+                            }
+                        },
+                    }
+                    used_fused_kernel = true;
+                } else {
+                    const gate_d = gate_exps.?.data_ptr + ei * gate_stride;
+                    const up_d = up_exps.?.data_ptr + ei * up_stride;
+                    const ops = [_]backend_mod.GemvOp{
+                        .{ .w = .{ .data = gate_d, .dtype = dtype }, .y = self.ff_buf.ptr, .n = ff },
+                        .{ .w = .{ .data = up_d, .dtype = dtype }, .y = self.ff_buf2.ptr, .n = ff },
+                    };
+                    self.be.gemvMulti(self.hidden2.ptr, &ops, e);
+                }
+            }
+            if (!used_fused_kernel) {
+                self.be.geluMul(self.ff_buf.ptr, self.ff_buf2.ptr, self.ff_buf.ptr, ff);
+            }
+
+            self.doGemvExpert(self.ff_buf.ptr, down_exps.?, ei, down_stride, self.ff_buf2.ptr, e, ff);
+            self.be.sync();
+
+            self.be.addScaled(self.ff_buf2.ptr, moe_out.ptr, mix_weight, e);
+        }
+
+        t = self.perf.start();
+        if (self.fmt.layerTensor(li, "post_ffw_norm_2.weight")) |post_norm| {
+            self.be.rmsNorm(moe_out.ptr, self.normAsF32(post_norm, e), moe_out.ptr, e, self.rms_eps);
+        }
+        self.perf.end(.rms_norm, t);
+    }
+
+    const expertStride = model_mod.expertStride;
+
+    fn expertRowBytes(t: TensorInfo, n_rows: usize, k: usize) usize {
+        const be = backend_mod;
+        return switch (t.dtype) {
+            .f32 => k * be.f32_elem_bytes,
+            .f16 => k * be.f16_elem_bytes,
+            .bf16 => k * be.f16_elem_bytes,
+            .q4_0 => (k / be.quant_block_elems) * be.q4_0_block_bytes,
+            .q4_k => (k / be.quant_super_block_elems) * be.q4_k_block_bytes,
+            .q6_k => (k / be.quant_super_block_elems) * be.q6_k_block_bytes,
+            .q8_0 => (k / be.quant_block_elems) * be.q8_0_block_bytes,
+            else => blk: {
+                const stride = model_mod.expertWeightStride(t);
+                break :blk if (n_rows > 0) stride / n_rows else k * be.f32_elem_bytes;
+            },
+        };
+    }
+
+    fn doGemv(self: *Gemma4Model, x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
+        if (t.dtype != .mlx_q) {
+            self.be.gemv(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n, k);
+            return;
+        }
+        const key = @intFromPtr(t.data_ptr);
+        const slot = key % mlx_companion_cache_size;
+        var companion: MlxCompanion = undefined;
+        if (self.mlx_cc_keys[slot] == key) {
+            companion = self.mlx_cc_vals[slot];
+        } else {
+            const base_name = t.name;
+            const prefix_len = if (std.mem.endsWith(u8, base_name, ".weight"))
+                base_name.len - ".weight".len
+            else
+                base_name.len;
+            var sbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
+            var bbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
+            const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{base_name[0..prefix_len]}) catch return;
+            const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{base_name[0..prefix_len]}) catch return;
+            const st = self.fmt.getTensor(s_name) orelse return;
+            const bt = self.fmt.getTensor(b_name) orelse return;
+            companion = .{ .scales = st.data_ptr, .biases = bt.data_ptr };
+            self.mlx_cc_keys[slot] = key;
+            self.mlx_cc_vals[slot] = companion;
+        }
+        self.be.gemvMlxQ(
+            x,
+            t.data_ptr,
+            companion.scales,
+            companion.biases,
+            y,
+            n,
+            k,
+            self.mlx_bits,
+        );
+    }
+
+    const GemvSpec = struct { t: TensorInfo, y: [*]f32, n: usize };
+
+    fn doGemvMulti(self: *Gemma4Model, x: [*]const f32, k: usize, specs: []const GemvSpec) void {
+        const GemvOp = backend_mod.GemvOp;
+        var ops: [4]GemvOp = undefined;
+        std.debug.assert(specs.len <= ops.len);
+
+        for (specs, 0..) |spec, i| {
+            if (spec.t.dtype == .mlx_q) {
+                const key = @intFromPtr(spec.t.data_ptr);
+                const slot = key % mlx_companion_cache_size;
+                var companion: MlxCompanion = undefined;
+                if (self.mlx_cc_keys[slot] == key) {
+                    companion = self.mlx_cc_vals[slot];
+                } else {
+                    const base = spec.t.name;
+                    const plen = if (std.mem.endsWith(u8, base, ".weight")) base.len - 7 else base.len;
+                    var sb: [model_mod.tensor_name_buf_size]u8 = undefined;
+                    var bb: [model_mod.tensor_name_buf_size]u8 = undefined;
+                    const sn = std.fmt.bufPrint(&sb, "{s}.scales", .{base[0..plen]}) catch return;
+                    const bn = std.fmt.bufPrint(&bb, "{s}.biases", .{base[0..plen]}) catch return;
+                    const st = self.fmt.getTensor(sn) orelse return;
+                    const bt = self.fmt.getTensor(bn) orelse return;
+                    companion = .{ .scales = st.data_ptr, .biases = bt.data_ptr };
+                    self.mlx_cc_keys[slot] = key;
+                    self.mlx_cc_vals[slot] = companion;
+                }
+                ops[i] = .{
+                    .w = .{ .data = spec.t.data_ptr, .dtype = spec.t.dtype },
+                    .y = spec.y,
+                    .n = spec.n,
+                    .mlx_scales = companion.scales,
+                    .mlx_biases = companion.biases,
+                    .mlx_bits = self.mlx_bits,
+                };
+            } else {
+                ops[i] = .{
+                    .w = .{ .data = spec.t.data_ptr, .dtype = spec.t.dtype },
+                    .y = spec.y,
+                    .n = spec.n,
+                };
+            }
+        }
+        self.be.gemvMulti(x, ops[0..specs.len], k);
+    }
+
+    fn doGemvExpert(self: *Gemma4Model, x: [*]const f32, exp_t: TensorInfo, ei: usize, stride: usize, y: [*]f32, n: usize, k: usize) void {
+        const data = exp_t.data_ptr + ei * stride;
+        if (exp_t.dtype != .mlx_q) {
+            self.be.gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
+            return;
+        }
+        if (model_mod.mlxGemv(self.be, self.fmt, x, exp_t, y, n, k)) return;
+        self.be.gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
+    }
+
+    fn warmNormCache(self: *Gemma4Model) void {
+        const e: usize = self.n_embd;
+        const pd: usize = self.ple_dim;
+        if (self.fmt.getTensor("output_norm.weight")) |t| _ = self.normAsF32(t, e);
+        if (pd > 0) {
+            if (self.fmt.getTensor("per_layer_proj_norm.weight")) |t| _ = self.normAsF32(t, pd);
+        }
+        for (0..self.n_layers) |i| {
+            const li: u32 = @intCast(i);
+            const hd: usize = if (self.layer_is_global[i]) self.gl_head_dim else self.sl_head_dim;
+            if (self.fmt.layerTensor(li, "attn_norm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| _ = self.normAsF32(t, hd);
+            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| _ = self.normAsF32(t, hd);
+            if (self.fmt.layerTensor(li, "post_attention_norm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "ffn_norm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "post_ffw_norm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "pre_ffw_norm_2.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "post_ffw_norm_1.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "post_ffw_norm_2.weight")) |t| _ = self.normAsF32(t, e);
+            if (pd > 0) {
+                if (self.fmt.layerTensor(li, "post_norm.weight")) |t| _ = self.normAsF32(t, e);
+            }
+        }
+    }
+
+    fn normAsF32(self: *Gemma4Model, t: TensorInfo, n: usize) [*]const f32 {
+        const needs_convert = t.dtype == .bf16 or self.norm_add_one;
+        if (!needs_convert) return @ptrCast(@alignCast(t.data_ptr));
+
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return entry.data.ptr;
+        }
+
+        if (self.norm_cache_len >= max_norm_entries)
+            @panic("normAsF32: norm cache overflow — increase max_norm_entries");
+        const buf = self.allocator.alloc(f32, n) catch |err| {
+            std.log.warn("normAsF32: alloc failed ({s}), using unconverted weights", .{@errorName(err)});
+            return @ptrCast(@alignCast(t.data_ptr));
+        };
+        const offset: f32 = if (self.norm_add_one) 1.0 else 0.0;
+        if (t.dtype == .bf16) {
+            const src: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
+            for (0..n) |i| buf[i] = quant.bf16ToF32(src[i]) + offset;
+        } else {
+            const src: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
+            for (0..n) |i| buf[i] = src[i] + offset;
+        }
+        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
+        self.norm_cache_len += 1;
+        return buf.ptr;
+    }
+
+    fn embLookup(self: *Gemma4Model, tok: u32) void {
+        const t = self.fmt.getTensor("token_embd.weight") orelse {
+            @memset(self.hidden, 0);
+            return;
+        };
+        if (t.dtype == .mlx_q) {
+            const st = self.fmt.getTensor("token_embd.scales") orelse return;
+            const bt = self.fmt.getTensor("token_embd.biases") orelse return;
+            mlx_ops.mlxEmbLookup(
+                self.hidden.ptr,
+                @ptrCast(@alignCast(t.data_ptr)),
+                @ptrCast(@alignCast(st.data_ptr)),
+                @ptrCast(@alignCast(bt.data_ptr)),
+                tok,
+                self.n_embd,
+                self.mlx_bits,
+            );
+        } else {
+            self.be.embLookup(.{ .data = t.data_ptr, .dtype = t.dtype }, tok, self.hidden.ptr, self.n_embd);
+            self.be.sync();
+        }
+        const V8 = @Vector(8, f32);
+        const scale_v: V8 = @splat(self.embd_scale);
+        const n: usize = self.n_embd;
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            self.hidden[i..][0..8].* = @as(V8, self.hidden[i..][0..8].*) * scale_v;
+        }
+        while (i < n) : (i += 1) self.hidden[i] *= self.embd_scale;
+    }
+
+    fn computePleEmbeddings(self: *Gemma4Model, tok: u32) void {
+        const pd: usize = self.ple_dim;
+        const nl: usize = self.n_layers;
+        const total_ple_dim: usize = nl * pd;
+        const e: usize = self.n_embd;
+
+        const ple_embd_t = self.fmt.getTensor("per_layer_token_embd.weight") orelse {
+            @memset(self.ple_combined, 0);
+            return;
+        };
+        self.be.embLookup(.{ .data = ple_embd_t.data_ptr, .dtype = ple_embd_t.dtype }, tok, self.ple_combined.ptr, total_ple_dim);
+        self.be.sync();
+
+        const emb_scale = self.ple_embd_scale;
+        for (self.ple_combined[0..total_ple_dim]) |*v| v.* *= emb_scale;
+
+        const proj_t = self.fmt.getTensor("per_layer_model_proj.weight") orelse return;
+        const ctx_proj = self.attn_out[0..total_ple_dim];
+        self.doGemv(self.hidden.ptr, proj_t, ctx_proj.ptr, total_ple_dim, e);
+        self.be.sync();
+
+        const proj_scale = self.ple_proj_scale;
+        for (ctx_proj) |*v| v.* *= proj_scale;
+
+        const proj_norm_t = self.fmt.getTensor("per_layer_proj_norm.weight");
+        if (proj_norm_t) |pn| {
+            const norm_w = self.normAsF32(pn, pd);
+            for (0..nl) |li| {
+                const base = li * pd;
+                var sum_sq: f32 = 0.0;
+                for (0..pd) |j| sum_sq += ctx_proj[base + j] * ctx_proj[base + j];
+                const rms = @sqrt(sum_sq / @as(f32, @floatFromInt(pd)) + self.rms_eps);
+                const inv_rms = 1.0 / rms;
+                for (0..pd) |j| ctx_proj[base + j] = ctx_proj[base + j] * inv_rms * norm_w[j];
+            }
+        }
+
+        for (0..total_ple_dim) |i| {
+            self.ple_combined[i] = (self.ple_combined[i] + ctx_proj[i]) * ple_combination_scale;
+        }
+    }
+
+    fn applyPle(self: *Gemma4Model, li: u32) !void {
+        const e: usize = self.n_embd;
+        const pd: usize = self.ple_dim;
+
+        const gate_w = self.fmt.layerTensor(li, "inp_gate.weight") orelse return;
+        self.doGemv(self.hidden.ptr, gate_w, self.ple_gate_buf.ptr, pd, e);
+        self.be.sync();
+
+        math_ops.applyGelu(self.ple_gate_buf[0..pd]);
+
+        const ple_offset: usize = @as(usize, li) * pd;
+        const ple_input = self.ple_combined[ple_offset..][0..pd];
+        for (0..pd) |i| self.ple_gate_buf[i] *= ple_input[i];
+
+        const proj_w = self.fmt.layerTensor(li, "proj.weight") orelse return;
+        self.doGemv(self.ple_gate_buf.ptr, proj_w, self.dense_out.ptr, e, pd);
+
+        if (self.fmt.layerTensor(li, "post_norm.weight")) |post_norm_w| {
+            self.be.rmsNorm(self.dense_out.ptr, self.normAsF32(post_norm_w, e), self.dense_out.ptr, e, self.rms_eps);
+        }
+
+        self.be.add(self.hidden.ptr, self.dense_out.ptr, self.hidden.ptr, e);
+    }
+
+    fn applySoftcap(self: *Gemma4Model) void {
+        const V8 = @Vector(8, f32);
+        const inv_v: V8 = @splat(1.0 / self.final_logit_softcap);
+        const cap_v: V8 = @splat(self.final_logit_softcap);
+        const one: V8 = @splat(1.0);
+        const two: V8 = @splat(2.0);
+        const n = self.logits_buf.len;
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const x: V8 = self.logits_buf[i..][0..8].*;
+            const t = x * inv_v;
+            const e2t = @exp(two * t);
+            self.logits_buf[i..][0..8].* = cap_v * (e2t - one) / (e2t + one);
+        }
+        const inv = 1.0 / self.final_logit_softcap;
+        const cap = self.final_logit_softcap;
+        while (i < n) : (i += 1) {
+            self.logits_buf[i] = cap * @as(f32, math.tanh(self.logits_buf[i] * inv));
+        }
+    }
+};
+
+fn rmsNormPlain(output: [*]f32, input: [*]const f32, n: usize, eps: f32) void {
+    const V8 = @Vector(8, f32);
+    var ss_acc: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const v: V8 = input[i..][0..8].*;
+        ss_acc = @mulAdd(V8, v, v, ss_acc);
+    }
+    var sum_sq: f32 = @reduce(.Add, ss_acc);
+    while (i < n) : (i += 1) sum_sq += input[i] * input[i];
+    const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(n)) + eps);
+    const inv_v: V8 = @splat(inv_rms);
+    i = 0;
+    while (i + 8 <= n) : (i += 8) {
+        output[i..][0..8].* = @as(V8, input[i..][0..8].*) * inv_v;
+    }
+    while (i < n) : (i += 1) output[i] = input[i] * inv_rms;
+}
+
+fn rmsNormPlainMulti(x: [*]f32, n_heads: usize, hd: usize, eps: f32) void {
+    const V8 = @Vector(8, f32);
+    for (0..n_heads) |h| {
+        const base = h * hd;
+        var ss_acc: V8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= hd) : (i += 8) {
+            const v: V8 = x[base + i ..][0..8].*;
+            ss_acc = @mulAdd(V8, v, v, ss_acc);
+        }
+        var sum_sq: f32 = @reduce(.Add, ss_acc);
+        while (i < hd) : (i += 1) sum_sq += x[base + i] * x[base + i];
+        const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(hd)) + eps);
+        const inv_v: V8 = @splat(inv_rms);
+        i = 0;
+        while (i + 8 <= hd) : (i += 8) {
+            x[base + i ..][0..8].* = @as(V8, x[base + i ..][0..8].*) * inv_v;
+        }
+        while (i < hd) : (i += 1) x[base + i] *= inv_rms;
+    }
+}
+
+fn softmaxInPlace(x: []f32) void {
+    var max_val: f32 = -math.inf(f32);
+    for (x) |v| if (v > max_val) {
+        max_val = v;
+    };
+    var sum: f32 = 0.0;
+    for (x) |*v| {
+        v.* = @exp(v.* - max_val);
+        sum += v.*;
+    }
+    if (sum > 0.0) {
+        const inv_sum = 1.0 / sum;
+        for (x) |*v| v.* *= inv_sum;
+    }
+}
+
+test "Gemma4 layer type detection" {
+    const interval: u32 = 6;
+    const n_layers: usize = 30;
+    var layer_is_global: [max_layers]bool = [_]bool{false} ** max_layers;
+    for (0..n_layers) |i| {
+        layer_is_global[i] = ((i + 1) % interval == 0);
+    }
+    try std.testing.expect(layer_is_global[5]);
+    try std.testing.expect(layer_is_global[11]);
+    try std.testing.expect(layer_is_global[17]);
+    try std.testing.expect(layer_is_global[23]);
+    try std.testing.expect(layer_is_global[29]);
+    try std.testing.expect(!layer_is_global[0]);
+    try std.testing.expect(!layer_is_global[4]);
+    try std.testing.expect(!layer_is_global[6]);
+    try std.testing.expect(!layer_is_global[28]);
+
+    var global_count: usize = 0;
+    for (0..n_layers) |i| {
+        if (layer_is_global[i]) global_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 5), global_count);
+}
+
+test "Gemma4 shared KV mapping" {
+    const n_layers: usize = 30;
+    const n_kv_shared: usize = 4;
+    const interval: u32 = 6;
+
+    var layer_is_global: [max_layers]bool = [_]bool{false} ** max_layers;
+    for (0..n_layers) |i| {
+        layer_is_global[i] = ((i + 1) % interval == 0);
+    }
+
+    var kv_source: [max_layers]u32 = undefined;
+    for (0..n_layers) |i| kv_source[i] = @intCast(i);
+
+    const first_shared = n_layers - n_kv_shared;
+    for (first_shared..n_layers) |i| {
+        const is_gl = layer_is_global[i];
+        var src: usize = i;
+        var j: usize = i;
+        while (j > 0) {
+            j -= 1;
+            if (j < first_shared and layer_is_global[j] == is_gl) {
+                src = j;
+                break;
+            }
+        }
+        kv_source[i] = @intCast(src);
+    }
+
+    try std.testing.expect(!layer_is_global[26]);
+    try std.testing.expect(kv_source[26] < first_shared);
+    try std.testing.expect(!layer_is_global[kv_source[26]]);
+
+    try std.testing.expect(layer_is_global[29]);
+    try std.testing.expect(kv_source[29] < first_shared);
+    try std.testing.expect(layer_is_global[kv_source[29]]);
+
+    for (0..first_shared) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), kv_source[i]);
+    }
+}
+
+test "Gemma4 per-layer KV head count defaults" {
+    const n_layers: usize = 30;
+    const interval: u32 = 6;
+    const sl_kv: u32 = 8;
+    const gl_kv: u32 = 2;
+
+    var layer_is_global: [max_layers]bool = [_]bool{false} ** max_layers;
+    var per_layer_n_kv_head: [max_layers]u32 = [_]u32{0} ** max_layers;
+
+    for (0..n_layers) |i| {
+        layer_is_global[i] = ((i + 1) % interval == 0);
+        per_layer_n_kv_head[i] = if (layer_is_global[i]) gl_kv else sl_kv;
+    }
+
+    try std.testing.expectEqual(sl_kv, per_layer_n_kv_head[0]);
+    try std.testing.expectEqual(sl_kv, per_layer_n_kv_head[4]);
+    try std.testing.expectEqual(gl_kv, per_layer_n_kv_head[5]);
+    try std.testing.expectEqual(gl_kv, per_layer_n_kv_head[29]);
+}
+
+test "Gemma4 dense variant detection" {
+    const cases = [_]struct { n_experts: u32, exp_top_k: u32, exp_moe_dim: u32 }{
+        .{ .n_experts = 0, .exp_top_k = 0, .exp_moe_dim = 0 },
+        .{ .n_experts = default_n_experts, .exp_top_k = default_top_k_experts, .exp_moe_dim = default_moe_intermediate },
+    };
+    for (cases) |c| {
+        const top_k: u32 = if (c.n_experts == 0) 0 else default_top_k_experts;
+        const moe_dim: u32 = if (c.n_experts == 0) 0 else default_moe_intermediate;
+        try std.testing.expectEqual(c.exp_top_k, top_k);
+        try std.testing.expectEqual(c.exp_moe_dim, moe_dim);
+    }
+}

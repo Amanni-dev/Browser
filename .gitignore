@@ -1,0 +1,35 @@
+# Build artifacts
+zig-out/
+.zig-cache/
+src/snapshot.bin
+
+# Zig compiler (bundled, too large for git)
+zig-0.15.2/
+
+# V8 build cache (690 MB, fetched on demand)
+.lp-cache/
+
+# Config files with API keys — never commit
+llm_config.json
+ui_llm_config.json
+agent_config.json
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+*.bak
+*.orig
+*~
+*.swp
+*.swo
+
+# Environment
+.env
+.env.*
+
+# Secrets
+*.key
+*.pem
+*.p12

@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<script id=response>
+  {
+    let response = new Response("Hello, World!");
+    testing.expectEqual(200, response.status);
+    testing.expectEqual("", response.statusText);
+    testing.expectEqual(true, response.ok);
+    testing.expectEqual("", response.url);
+    testing.expectEqual(false, response.redirected);
+  }
+
+  {
+    let response2 = new Response("Error occurred", {
+      status: 404,
+      statusText: "Not Found",
+      headers: {
+          "Content-Type": "text/plain",
+          "X-Custom": "test-value",
+          "Cache-Control": "no-cache"
+      }
+    });
+    testing.expectEqual(404, response2.status);
+    testing.expectEqual("Not Found", response2.statusText);
+    testing.expectEqual(false, response2.ok);
+    testing.expectEqual("test-value", response2.headers.get("X-Custom"));
+    testing.expectEqual("no-cache", response2.headers.get("cache-control"));
+  }
+
+  {
+    let response3 = new Response("Created", { status: 201, statusText: "Created" });
+    testing.expectEqual("default", response3.type);
+    testing.expectEqual(201, response3.status);
+    testing.expectEqual("Created", response3.statusText);
+    testing.expectEqual(true, response3.ok);
+  }
+
+  {
+    let nullResponse = new Response(null);
+    testing.expectEqual(200, nullResponse.status);
+    testing.expectEqual("", nullResponse.statusText);
+  }
+
+  {
+    let emptyResponse = new Response("");
+    testing.expectEqual(200, emptyResponse.status);
+  }
+</script>
+
+<script id=body_methods>
+  testing.async(async () => {
+    const response = new Response('Hello, World!');
+    const text = await response.text();
+    testing.expectEqual('Hello, World!', text);
+  });
+
+  testing.async(async () => {
+    const response = new Response('{"name": "test"}');
+    const json = await response.json();
+    testing.expectEqual('test', json.name);
+  });
+
+  testing.async(async () => {
+    const response = new Response('binary data');
+    const buffer = await response.arrayBuffer();
+    testing.expectEqual(true, buffer instanceof ArrayBuffer);
+    testing.expectEqual(11, buffer.byteLength);
+  });
+
+  testing.async(async () => {
+    const response = new Response('blob content', {
+      headers: { 'Content-Type': 'text/plain' }
+    });
+    const blob = await response.blob();
+    testing.expectEqual(true, blob instanceof Blob);
+    testing.expectEqual(12, blob.size);
+    testing.expectEqual('text/plain', blob.type);
+  });
+
+  testing.async(async () => {
+    const response = new Response('bytes');
+    const bytes = await response.bytes();
+    testing.expectEqual(true, bytes instanceof Uint8Array);
+    testing.expectEqual(5, bytes.length);
+  });
+</script>
+
+<script id=clone>
+  {
+    const response1 = new Response('test body', {
+      status: 201,
+      statusText: 'Created',
+      headers: { 'X-Custom': 'value' }
+    });
+
+    const response2 = response1.clone();
+
+    testing.expectEqual(response1.status, response2.status);
+    testing.expectEqual(response1.statusText, response2.statusText);
+    testing.expectEqual('value', response2.headers.get('X-Custom'));
+  }
+
+  testing.async(async () => {
+    const response1 = new Response('cloned body');
+    const response2 = response1.clone();
+
+    const text1 = await response1.text();
+    const text2 = await response2.text();
+
+    testing.expectEqual('cloned body', text1);
+    testing.expectEqual('cloned body', text2);
+  });
+</script>
+
+<script id=body_types>
+  // Test Response with ArrayBuffer body
+  testing.async(async () => {
+    const data = new Uint8Array([72, 101, 108, 108, 111]); // "Hello"
+    const arrayBuffer = data.buffer;
+    const response = new Response(arrayBuffer);
+
+    const result = await response.arrayBuffer();
+    testing.expectEqual(true, result instanceof ArrayBuffer);
+    testing.expectEqual(5, result.byteLength);
+
+    const view = new Uint8Array(result);
+    testing.expectEqual(72, view[0]);  // 'H'
+    testing.expectEqual(111, view[4]); // 'o'
+  });
+
+  // Test Response with Uint8Array body
+  testing.async(async () => {
+    const data = new Uint8Array([87, 111, 114, 108, 100]); // "World"
+    const response = new Response(data);
+
+    const result = await response.arrayBuffer();
+    testing.expectEqual(true, result instanceof ArrayBuffer);
+    testing.expectEqual(5, result.byteLength);
+
+    const view = new Uint8Array(result);
+    testing.expectEqual(87, view[0]);  // 'W'
+    testing.expectEqual(100, view[4]); // 'd'
+  });
+
+  // Test Response with Blob body
+  testing.async(async () => {
+    const blob = new Blob(['Test', 'Data'], { type: 'text/plain' });
+    const response = new Response(blob);
+
+    const text = await response.text();
+    testing.expectEqual('TestData', text);
+  });
+
+  // Test Response with ReadableStream body
+  testing.async(async () => {
+    const chunks = [
+      new Uint8Array([65, 66, 67]), // "ABC"
+      new Uint8Array([68, 69, 70])  // "DEF"
+    ];
+    let chunkIndex = 0;
+
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (chunkIndex < chunks.length) {
+          controller.enqueue(chunks[chunkIndex++]);
+        } else {
+          controller.close();
+        }
+      }
+    });
+
+    const response = new Response(stream);
+
+    const result = await response.arrayBuffer();
+    testing.expectEqual(true, result instanceof ArrayBuffer);
+    testing.expectEqual(6, result.byteLength);
+
+    const view = new Uint8Array(result);
+    testing.expectEqual(65, view[0]); // 'A'
+    testing.expectEqual(66, view[1]); // 'B'
+    testing.expectEqual(67, view[2]); // 'C'
+    testing.expectEqual(68, view[3]); // 'D'
+    testing.expectEqual(69, view[4]); // 'E'
+    testing.expectEqual(70, view[5]); // 'F'
+  });
+
+  // Test Response.body returns ReadableStream
+  testing.async(async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.close();
+      }
+    });
+
+    const response = new Response(stream);
+    const body = response.body;
+    testing.expectEqual(true, body instanceof ReadableStream);
+  });
+</script>
+
+<script id=body_used>
+  testing.async(async () => {
+    const response = new Response('hi');
+    testing.expectFalse(response.bodyUsed);
+    await response.text();
+    testing.expectTrue(response.bodyUsed);
+
+    // Re-consuming a used body rejects.
+    let rejected = false;
+    try { await response.text(); } catch (e) { rejected = true; }
+    testing.expectTrue(rejected);
+  });
+
+  testing.async(async () => {
+    // A bodyless response is never "used".
+    const response = new Response();
+    testing.expectFalse(response.bodyUsed);
+    await response.text();
+    testing.expectFalse(response.bodyUsed);
+  });
+
+  testing.async(async () => {
+    // text() decodes as UTF-8, stripping a leading BOM.
+    const response = new Response('﻿hi');
+    testing.expectEqual('hi', await response.text());
+  });
+</script>
+
+<script id=default_type>
+  {
+    testing.expectEqual('default', new Response('x').type);
+  }
+</script>
+
+<script id=content_type_from_body>
+  {
+    testing.expectEqual('text/plain;charset=UTF-8', new Response('x').headers.get('content-type'));
+  }
+  {
+    const usp = new URLSearchParams({ a: '1' });
+    testing.expectEqual('application/x-www-form-urlencoded;charset=UTF-8', new Response(usp).headers.get('content-type'));
+  }
+  {
+    const blob = new Blob(['x'], { type: 'text/CustomCase' });
+    testing.expectEqual('text/customcase', new Response(blob).headers.get('content-type'));
+  }
+  {
+    // Buffer sources carry no default Content-Type.
+    testing.expectTrue(new Response(new Uint8Array([1, 2, 3])).headers.get('content-type') === null);
+  }
+</script>

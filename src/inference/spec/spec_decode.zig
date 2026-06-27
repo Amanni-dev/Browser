@@ -1,0 +1,415 @@
+// Copyright (C) 2026  Amanni
+//
+// hello@amanni.dev
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+const std = @import("std");
+const Model = @import("../models/model.zig").Model;
+const math_ops = @import("../ops/math.zig");
+const ddtree = @import("ddtree.zig");
+
+pub const max_draft_tokens: usize = 32;
+const log_softmax_eps: f32 = 1e-10;
+
+pub const SpecState = struct {
+    draft_tokens: [max_draft_tokens]u32 = undefined,
+    draft_log_probs: []f32 = &.{},
+    depth_slices: [max_draft_tokens][]const f32 = undefined,
+    sampling_buf: []f32 = &.{},
+    n_draft: u32 = 0,
+    k: u32,
+    vocab_size: u32,
+
+    total_accepted: u64 = 0,
+    total_drafted: u64 = 0,
+    total_rounds: u64 = 0,
+
+    k_accept_counts: [max_draft_tokens]u32 = .{0} ** max_draft_tokens,
+    k_total_counts: [max_draft_tokens]u32 = .{0} ** max_draft_tokens,
+    adaptive_k_enabled: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, k: u32, vocab_size: u32) !SpecState {
+        return .{
+            .k = k,
+            .vocab_size = vocab_size,
+            .draft_log_probs = try allocator.alloc(f32, max_draft_tokens * vocab_size),
+            .sampling_buf = try allocator.alloc(f32, vocab_size),
+        };
+    }
+
+    pub fn deinit(self: *SpecState, allocator: std.mem.Allocator) void {
+        if (self.draft_log_probs.len > 0) allocator.free(self.draft_log_probs);
+        if (self.sampling_buf.len > 0) allocator.free(self.sampling_buf);
+    }
+
+    pub fn acceptanceRate(self: SpecState) f32 {
+        if (self.total_drafted == 0) return 0;
+        return @as(f32, @floatFromInt(self.total_accepted)) / @as(f32, @floatFromInt(self.total_drafted));
+    }
+
+    pub fn meanAccepted(self: SpecState) f32 {
+        if (self.total_rounds == 0) return 0;
+        return @as(f32, @floatFromInt(self.total_accepted)) / @as(f32, @floatFromInt(self.total_rounds));
+    }
+
+    pub fn recordRound(self: *SpecState, accepted: u32) void {
+        self.total_accepted += accepted;
+        self.total_drafted += self.n_draft;
+        self.total_rounds += 1;
+
+        if (self.adaptive_k_enabled and self.n_draft > 0 and self.n_draft <= max_draft_tokens) {
+            const ki = self.n_draft - 1;
+            self.k_total_counts[ki] += 1;
+            self.k_accept_counts[ki] += accepted;
+        }
+    }
+
+    pub fn optimalK(self: *const SpecState) u32 {
+        if (!self.adaptive_k_enabled or self.total_rounds < 10) return self.k;
+
+        var best_k: u32 = self.k;
+        var best_ev: f32 = 0;
+        const min_samples: u32 = 3;
+
+        for (0..@min(self.k, max_draft_tokens)) |ki| {
+            if (self.k_total_counts[ki] < min_samples) continue;
+            const accept_rate = @as(f32, @floatFromInt(self.k_accept_counts[ki])) /
+                @as(f32, @floatFromInt(self.k_total_counts[ki] * (@as(u32, @intCast(ki)) + 1)));
+            const k_val: f32 = @floatFromInt(ki + 1);
+            const ev = k_val * accept_rate + 1.0;
+            if (ev > best_ev) {
+                best_ev = ev;
+                best_k = @intCast(ki + 1);
+            }
+        }
+        return best_k;
+    }
+};
+
+pub const SpecResult = struct {
+    accepted: u32,
+    next_token: u32,
+};
+
+pub fn draft(state: *SpecState, draft_model: *Model, last_token: u32) u32 {
+    var tok = last_token;
+    var n: u32 = 0;
+    while (n < state.k and n < max_draft_tokens) {
+        tok = draft_model.forward(tok) catch break;
+        state.draft_tokens[n] = tok;
+        n += 1;
+    }
+    state.n_draft = n;
+    return n;
+}
+
+pub fn draftWithLogits(state: *SpecState, draft_model: *Model, last_token: u32) u32 {
+    var tok = last_token;
+    var n: u32 = 0;
+    const vs = state.vocab_size;
+    while (n < state.k and n < max_draft_tokens) {
+        tok = draft_model.forward(tok) catch break;
+        const logits = draft_model.getLogits();
+        const offset = @as(usize, n) * vs;
+        const dst = state.draft_log_probs[offset..][0..vs];
+        @memcpy(dst, logits);
+        logSoftmax(dst);
+        state.draft_tokens[n] = tok;
+        state.depth_slices[n] = dst;
+        n += 1;
+    }
+    state.n_draft = n;
+    return n;
+}
+
+pub fn verifySequential(
+    state: *SpecState,
+    target_model: *Model,
+    draft_model: *Model,
+    last_accepted_token: u32,
+    pre_draft_pos: usize,
+) SpecResult {
+    if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
+    target_model.setKvSeqLen(pre_draft_pos);
+    var accepted: u32 = 0;
+
+    for (0..state.n_draft) |i| {
+        const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
+        const target_next = target_model.forward(input) catch break;
+
+        if (target_next == state.draft_tokens[i]) {
+            accepted += 1;
+        } else {
+            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, target_next);
+        }
+    }
+
+    const last_draft = state.draft_tokens[state.n_draft - 1];
+    const bonus = target_model.forward(last_draft) catch last_draft;
+    return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
+}
+
+pub fn verifySampling(
+    state: *SpecState,
+    target_model: *Model,
+    draft_model: *Model,
+    last_accepted_token: u32,
+    pre_draft_pos: usize,
+    temperature: f32,
+    rng: std.Random,
+) SpecResult {
+    if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
+    target_model.setKvSeqLen(pre_draft_pos);
+    const vs = state.vocab_size;
+    var accepted: u32 = 0;
+
+    for (0..state.n_draft) |i| {
+        const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
+        _ = target_model.forward(input) catch break;
+
+        const target_logits = target_model.getLogits();
+        const draft_lp = state.draft_log_probs[i * vs ..][0..vs];
+        const tp = state.sampling_buf[0..vs];
+        softmaxWithTemp(target_logits, tp, temperature);
+
+        const draft_tok = state.draft_tokens[i];
+        const q_tok = @exp(draft_lp[draft_tok]);
+        const p_tok = tp[draft_tok];
+
+        if (q_tok > 0 and rng.float(f32) < @min(1.0, p_tok / q_tok)) {
+            accepted += 1;
+        } else {
+            const correction = sampleResidual(tp, draft_lp, vs, rng, state.sampling_buf);
+            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, correction);
+        }
+    }
+
+    const last_draft = state.draft_tokens[state.n_draft - 1];
+    _ = target_model.forward(last_draft) catch {
+        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_draft);
+    };
+    const bonus = math_ops.sampleToken(target_model.getLogits(), temperature, 0, 1.0, rng);
+    return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
+}
+
+pub fn verifyDDTree(
+    state: *SpecState,
+    target_model: *Model,
+    draft_model: *Model,
+    last_accepted_token: u32,
+    budget: u32,
+    pre_draft_pos: usize,
+) SpecResult {
+    if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
+
+    target_model.setKvSeqLen(pre_draft_pos);
+
+    var builder = ddtree.DDTreeBuilder{};
+    builder.budget = @min(budget, ddtree.max_budget);
+    builder.presort(state.depth_slices[0..state.n_draft]);
+    builder.buildTree();
+
+    if (builder.n_nodes == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
+
+    const tree = builder.compile(@intCast(pre_draft_pos));
+
+    batch: {
+        var aug_ids: [ddtree.max_budget + 1]u32 = undefined;
+        var aug_pos: [ddtree.max_budget + 1]u32 = undefined;
+        var aug_masks: [ddtree.max_budget + 1][8]u64 = undefined;
+        const total: u32 = tree.n_nodes + 1;
+
+        aug_ids[0] = last_accepted_token;
+        aug_pos[0] = @intCast(pre_draft_pos);
+        @memset(&aug_masks[0], 0);
+        aug_masks[0][0] = 1;
+
+        for (0..tree.n_nodes) |i| {
+            aug_ids[i + 1] = tree.input_ids[i];
+            aug_pos[i + 1] = tree.position_ids[i] + 1;
+            @memset(&aug_masks[i + 1], 0);
+            aug_masks[i + 1][0] = 1;
+            for (0..tree.n_nodes) |j| {
+                if (ddtree.CompiledTree.isAncestor(tree.ancestor_masks[i], j)) {
+                    const shifted = j + 1;
+                    aug_masks[i + 1][shifted / 64] |= @as(u64, 1) << @intCast(@as(u6, @truncate(shifted)));
+                }
+            }
+        }
+
+        target_model.forwardTree(aug_ids[0..total], aug_pos[0..total], &aug_masks, total) catch break :batch;
+
+        var accepted: u32 = 0;
+        var current_parent: i32 = -1;
+        const first_target = target_model.treeLogits(0);
+
+        if (tree.findChild(-1, first_target)) |first_child| {
+            state.draft_tokens[0] = first_target;
+            accepted = 1;
+            current_parent = @intCast(first_child);
+            var cur_child: u32 = first_child;
+
+            while (accepted < builder.n_nodes) {
+                const next = target_model.treeLogits(cur_child + 1);
+                if (tree.findChild(current_parent, next)) |next_child| {
+                    state.draft_tokens[accepted] = next;
+                    accepted += 1;
+                    current_parent = @intCast(next_child);
+                    cur_child = next_child;
+                } else {
+                    return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, next);
+                }
+            }
+        } else {
+            target_model.setKvSeqLen(pre_draft_pos);
+            _ = target_model.forward(last_accepted_token) catch |err| {
+                std.log.warn("spec verify: target forward failed: {s}", .{@errorName(err)});
+            };
+            return finishRound(state, target_model, draft_model, 0, pre_draft_pos, first_target);
+        }
+
+        target_model.setKvSeqLen(pre_draft_pos);
+        var commit_tok = last_accepted_token;
+        for (0..accepted) |i| {
+            _ = target_model.forward(commit_tok) catch |err| {
+                std.log.warn("spec commit: target forward failed at token {d}/{d}: {s}", .{ i, accepted, @errorName(err) });
+                break;
+            };
+            commit_tok = state.draft_tokens[i];
+        }
+        const bonus = target_model.forward(commit_tok) catch commit_tok;
+        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
+    }
+    return verifyDDTreeSequential(state, target_model, draft_model, last_accepted_token, &builder, &tree, pre_draft_pos);
+}
+
+fn verifyDDTreeSequential(
+    state: *SpecState,
+    target_model: *Model,
+    draft_model: *Model,
+    last_accepted_token: u32,
+    builder: *const ddtree.DDTreeBuilder,
+    tree: *const ddtree.CompiledTree,
+    pre_draft_pos: usize,
+) SpecResult {
+    var accepted: u32 = 0;
+    var current_parent: i32 = -1;
+    var input_tok = last_accepted_token;
+
+    while (true) {
+        const target_next = target_model.forward(input_tok) catch break;
+
+        if (tree.findChild(current_parent, target_next)) |child_idx| {
+            state.draft_tokens[accepted] = target_next;
+            accepted += 1;
+            current_parent = @intCast(child_idx);
+            input_tok = target_next;
+        } else {
+            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, target_next);
+        }
+
+        if (accepted >= builder.n_nodes) break;
+    }
+
+    const bonus = target_model.forward(input_tok) catch input_tok;
+    return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
+}
+
+fn finishRound(state: *SpecState, target_model: *Model, draft_model: *Model, accepted: u32, pre_draft_pos: usize, next_token: u32) SpecResult {
+    state.recordRound(accepted);
+    if (target_model.ptr != draft_model.ptr)
+        draft_model.setKvSeqLen(pre_draft_pos + accepted);
+    return .{ .accepted = accepted, .next_token = next_token };
+}
+
+fn softmaxWithTemp(logits: []const f32, out: []f32, temperature: f32) void {
+    const inv_t = 1.0 / temperature;
+    var max_val: f32 = logits[0] * inv_t;
+    for (logits[1..]) |v| {
+        const scaled = v * inv_t;
+        if (scaled > max_val) max_val = scaled;
+    }
+    var sum: f32 = 0;
+    for (logits, 0..) |v, i| {
+        out[i] = @exp(v * inv_t - max_val);
+        sum += out[i];
+    }
+    const inv_sum = 1.0 / sum;
+    for (out[0..logits.len]) |*v| v.* *= inv_sum;
+}
+
+fn sampleResidual(target_probs: []const f32, draft_log_probs: []const f32, vs: u32, rng: std.Random, buf: []f32) u32 {
+    var sum: f32 = 0;
+    for (0..vs) |i| {
+        const p = target_probs[i];
+        const q = @exp(draft_log_probs[i]);
+        buf[i] = @max(0.0, p - q);
+        sum += buf[i];
+    }
+    if (sum <= 0) return 0;
+    var r = rng.float(f32) * sum;
+    for (0..vs) |i| {
+        r -= buf[i];
+        if (r <= 0) return @intCast(i);
+    }
+    return vs - 1;
+}
+
+fn logSoftmax(logits: []f32) void {
+    var max_val: f32 = logits[0];
+    for (logits[1..]) |v| if (v > max_val) {
+        max_val = v;
+    };
+    var sum_exp: f32 = 0;
+    for (logits) |*v| {
+        v.* -= max_val;
+        const e = @exp(v.*);
+        sum_exp += e;
+    }
+    const log_z = @log(sum_exp + log_softmax_eps);
+    for (logits) |*v| v.* -= log_z;
+}
+
+test "SpecState init and stats" {
+    var s = try SpecState.init(std.testing.allocator, 5, 100);
+    defer s.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 5), s.k);
+    try std.testing.expectEqual(@as(f32, 0), s.acceptanceRate());
+
+    s.total_accepted = 8;
+    s.total_drafted = 10;
+    s.total_rounds = 2;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), s.acceptanceRate(), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), s.meanAccepted(), 0.01);
+}
+
+test "SpecState recordRound updates stats" {
+    var s = try SpecState.init(std.testing.allocator, 5, 100);
+    defer s.deinit(std.testing.allocator);
+
+    s.n_draft = 5;
+    s.recordRound(4);
+    try std.testing.expectEqual(@as(u32, 4), s.total_accepted);
+    try std.testing.expectEqual(@as(u32, 5), s.total_drafted);
+    try std.testing.expectEqual(@as(u32, 1), s.total_rounds);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), s.acceptanceRate(), 0.01);
+
+    s.n_draft = 3;
+    s.recordRound(3);
+    try std.testing.expectEqual(@as(u32, 7), s.total_accepted);
+    try std.testing.expectEqual(@as(u32, 8), s.total_drafted);
+    try std.testing.expectEqual(@as(u32, 2), s.total_rounds);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), s.meanAccepted(), 0.01);
+}
